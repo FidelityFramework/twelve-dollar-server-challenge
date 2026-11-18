@@ -1,0 +1,5 @@
+bin/
+build/
+targets/
+test-results/
+ChallengeServer.resolved.fidproj

@@ -1,0 +1,599 @@
+/// HTTP/1.1 request framing, JSON validation, JWT authentication, routing and response assembly.
+/// All scanners and state machines use tail-recursive `let rec` functions and tuple returns.
+/// `meta` (80 ints): request fields at 0..10, JSON container stack at 16..79.
+module ChallengeServer.Http
+
+open Fidelity.SQLite.Types
+open Fidelity.Data.JSON
+open ChallengeServer
+
+let M_METHOD = 0
+let M_PATH = 1
+let M_PATHEND = 2
+let M_AUTH = 3
+let M_AUTHEND = 4
+let M_BODY = 5
+let M_BODYLEN = 6
+let M_KEEP = 7
+let M_EXPECT = 8
+let M_USER = 9
+let M_NAMELEN = 10
+let STACK = 16
+let MAX_DEPTH = 64
+let META_LEN = 80
+let MAX_HEAD = 8192
+let MAX_BODY = 16384
+let MAX_TOKEN = 4096
+
+// ---- byte helpers (tail-recursive) ----
+
+let findByte (buf: int array) (from: int) (limit: int) (b: int) : int =
+    let rec loop (i: int) : int =
+        if i >= limit then -1
+        elif Json.getByte buf i = b then i
+        else loop (i + 1)
+    loop from
+
+let findCrlf (buf: int array) (from: int) (limit: int) : int =
+    let rec loop (i: int) : int =
+        if i + 1 >= limit then -1
+        elif Json.getByte buf i = 13 && Json.getByte buf (i + 1) = 10 then i
+        else loop (i + 1)
+    loop from
+
+/// True when buf[off..off+n) equals the bytes of `lit`.
+let bytesEqual (buf: int array) (off: int) (n: int) (lit: string) : bool =
+    if n <> lit.Length then false
+    else
+        let rec loop (i: int) : bool =
+            if i >= n then true
+            elif Json.getByte buf (off + i) = (int (String.charAt lit i) &&& 255) then loop (i + 1)
+            else false
+        loop 0
+
+/// ASCII case-insensitive comparison against a lowercase literal.
+let lowerEqual (buf: int array) (off: int) (n: int) (lit: string) : bool =
+    if n <> lit.Length then false
+    else
+        let rec loop (i: int) : bool =
+            if i >= n then true
+            else
+                let b = Json.getByte buf (off + i)
+                let lower = if b >= 65 && b <= 90 then b + 32 else b
+                if lower = (int (String.charAt lit i) &&& 255) then loop (i + 1)
+                else false
+        loop 0
+
+/// Decimal digits in buf[s..e), 1 to 9 digits. Returns -1 otherwise.
+let parseDecimal (buf: int array) (s: int) (e: int) : int =
+    let n = e - s
+    if n < 1 || n > 9 then -1
+    else
+        let rec loop (i: int) (v: int) : int =
+            if i >= e then v
+            else
+                let d = Json.getByte buf i - 48
+                if d < 0 || d > 9 then -1
+                else loop (i + 1) (v * 10 + d)
+        loop s 0
+
+/// Post id in buf[s..e): digits only, 1 to 18 digits, value > 0. Returns 0 when invalid.
+let parseId (buf: int array) (s: int) (e: int) : int =
+    let n = e - s
+    if n < 1 || n > 18 then 0
+    else
+        let rec loop (i: int) (v: int) : int =
+            if i >= e then v
+            else
+                let d = Json.getByte buf i - 48
+                if d < 0 || d > 9 then 0
+                else loop (i + 1) (v * 10 + d)
+        loop s 0
+
+// ---- request framing ----
+
+let private skipLinearWsLeft (buf: int array) (vs: int) (le: int) : int =
+    let rec loop (i: int) : int =
+        if i < le && (Json.getByte buf i = 32 || Json.getByte buf i = 9) then loop (i + 1)
+        else i
+    loop vs
+
+let private skipLinearWsRight (buf: int array) (vs: int) (ve: int) : int =
+    let rec loop (i: int) : int =
+        if i > vs && (Json.getByte buf (i - 1) = 32 || Json.getByte buf (i - 1) = 9) then loop (i - 1)
+        else i
+    loop ve
+
+/// Frames one request at buf[off..endIdx) and fills meta[0..8].
+/// Returns the request length when complete, -1 when more bytes are needed,
+/// -2 when the request is malformed or exceeds MAX_HEAD or MAX_BODY.
+let parseRequest (buf: int array) (off: int) (endIdx: int) (meta: int array) : int =
+    Crypto.poke meta M_EXPECT 0
+    let rec findHeaderEnd (i: int) : int =
+        if i + 3 >= endIdx then -1
+        elif Json.getByte buf i = 13 && Json.getByte buf (i + 1) = 10 && Json.getByte buf (i + 2) = 13 && Json.getByte buf (i + 3) = 10 then i
+        else findHeaderEnd (i + 1)
+    let headEnd = findHeaderEnd off
+    if headEnd < 0 then
+        if endIdx - off > MAX_HEAD then -2 else -1
+    else
+        let lineEnd = findCrlf buf off (headEnd + 2)
+        let sp1 = if lineEnd >= 0 then findByte buf off lineEnd 32 else -1
+        let sp2 = if sp1 >= 0 then findByte buf (sp1 + 1) lineEnd 32 else -1
+        if lineEnd < 0 || sp1 < 0 || sp2 < 0 then -2
+        else
+            let methodCode =
+                if bytesEqual buf off (sp1 - off) "GET" then 1
+                elif bytesEqual buf off (sp1 - off) "POST" then 2
+                else 0
+            let q = findByte buf (sp1 + 1) sp2 63
+            let pathEnd = if q >= 0 then q else sp2
+            let http10 = lineEnd - sp2 - 1 = 8 && Json.getByte buf (lineEnd - 1) = 48
+            let initialKeep = if http10 then 0 else 1
+            let rec parseHeaders (cur: int) (keep: int) (clen: int) (authStart: int) (authEnd: int) (expect: int) : (bool * int * int * int * int * int) =
+                if cur >= headEnd + 2 then
+                    (true, keep, clen, authStart, authEnd, expect)
+                else
+                    let le = findCrlf buf cur (headEnd + 2)
+                    if le < 0 then
+                        (false, keep, clen, authStart, authEnd, expect)
+                    else
+                        let colon = findByte buf cur le 58
+                        if colon <= cur then
+                            parseHeaders (le + 2) keep clen authStart authEnd expect
+                        else
+                            let vs = skipLinearWsLeft buf (colon + 1) le
+                            let ve = skipLinearWsRight buf vs le
+                            let nameLen = colon - cur
+                            if lowerEqual buf cur nameLen "content-length" then
+                                let v = parseDecimal buf vs ve
+                                if v < 0 then (false, keep, clen, authStart, authEnd, expect)
+                                else parseHeaders (le + 2) keep v authStart authEnd expect
+                            elif lowerEqual buf cur nameLen "authorization" then
+                                parseHeaders (le + 2) keep clen vs ve expect
+                            elif lowerEqual buf cur nameLen "connection" then
+                                let nextKeep =
+                                    if lowerEqual buf vs (ve - vs) "close" then 0
+                                    elif lowerEqual buf vs (ve - vs) "keep-alive" then 1
+                                    else keep
+                                parseHeaders (le + 2) nextKeep clen authStart authEnd expect
+                            elif lowerEqual buf cur nameLen "expect" then
+                                parseHeaders (le + 2) keep clen authStart authEnd 1
+                            elif lowerEqual buf cur nameLen "transfer-encoding" then
+                                (false, keep, clen, authStart, authEnd, expect)
+                            else
+                                parseHeaders (le + 2) keep clen authStart authEnd expect
+            let (ok, keep, clen, authStart, authEnd, expect) =
+                parseHeaders (lineEnd + 2) initialKeep 0 (-1) (-1) 0
+            if not ok || clen > MAX_BODY then -2
+            else
+                let bodyStart = headEnd + 4
+                Crypto.poke meta M_METHOD methodCode
+                Crypto.poke meta M_PATH (sp1 + 1)
+                Crypto.poke meta M_PATHEND pathEnd
+                Crypto.poke meta M_AUTH authStart
+                Crypto.poke meta M_AUTHEND authEnd
+                Crypto.poke meta M_BODY bodyStart
+                Crypto.poke meta M_BODYLEN clen
+                Crypto.poke meta M_KEEP keep
+                if endIdx - bodyStart < clen then
+                    Crypto.poke meta M_EXPECT expect
+                    -1
+                else
+                    (bodyStart - off) + clen
+
+// ---- JSON validation and member lookup ----
+
+let skipDigits (buf: int array) (from: int) (len: int) : int =
+    let rec loop (i: int) : int =
+        if i < len && Json.getByte buf i >= 48 && Json.getByte buf i <= 57 then loop (i + 1)
+        else i
+    loop from
+
+/// RFC 8259 number at buf[idx]. Returns the index after it or -1.
+let skipNumber (buf: int array) (idx: int) (len: int) : int =
+    let start = if Json.getByte buf idx = 45 then idx + 1 else idx
+    if start >= len then -1
+    else
+        let d = Json.getByte buf start
+        let intEnd =
+            if d = 48 then start + 1
+            elif d >= 49 && d <= 57 then skipDigits buf start len
+            else -1
+        if intEnd < 0 then -1
+        else
+            let fracEnd =
+                if intEnd < len && Json.getByte buf intEnd = 46 then
+                    let j = skipDigits buf (intEnd + 1) len
+                    if j = intEnd + 1 then -1 else j
+                else intEnd
+            if fracEnd < 0 then -1
+            elif fracEnd < len && (Json.getByte buf fracEnd = 101 || Json.getByte buf fracEnd = 69) then
+                let expStart =
+                    if fracEnd + 1 < len && (Json.getByte buf (fracEnd + 1) = 43 || Json.getByte buf (fracEnd + 1) = 45) then
+                        fracEnd + 2
+                    else
+                        fracEnd + 1
+                let expEnd = skipDigits buf expStart len
+                if expEnd = expStart then -1 else expEnd
+            else
+                fracEnd
+
+let matchLiteral (buf: int array) (idx: int) (len: int) (lit: string) : int =
+    let n = lit.Length
+    if idx + n <= len && bytesEqual buf idx n lit then idx + n else -1
+
+/// String, number, true, false or null at buf[idx]. Strings are validated by Json.decodeJsonString into `key`.
+let skipScalar (buf: int array) (idx: int) (len: int) (key: int array) : int =
+    let b = Json.getByte buf idx
+    if b = 34 then
+        let (j, _, _) = Json.decodeJsonString buf idx len key (Array.length key)
+        j
+    elif b = 116 then matchLiteral buf idx len "true"
+    elif b = 102 then matchLiteral buf idx len "false"
+    elif b = 110 then matchLiteral buf idx len "null"
+    elif b = 45 || (b >= 48 && b <= 57) then skipNumber buf idx len
+    else -1
+
+/// Validates one JSON value starting at buf[idx]. Returns the index after it or -1.
+/// Tail-recursive state machine; container kinds (1 object, 2 array) are kept in meta[STACK..], nesting limit MAX_DEPTH.
+/// States: 0 value expected, 1 after a value inside a container, 2 after '{', 3 key expected, 4 after '['.
+let skipValue (buf: int array) (idx: int) (len: int) (key: int array) (meta: int array) : int =
+    let rec step (cur: int) (depth: int) (state: int) : int =
+        let i = Json.skipWhitespace buf cur len
+        if i >= len then -1
+        else
+            let b = Json.getByte buf i
+            if state = 0 || state = 4 then
+                if state = 4 && b = 93 then
+                    let nextDepth = depth - 1
+                    if nextDepth = 0 then i + 1
+                    else step (i + 1) nextDepth 1
+                elif b = 123 || b = 91 then
+                    if depth >= MAX_DEPTH then -1
+                    else
+                        Crypto.poke meta (STACK + depth) (if b = 123 then 1 else 2)
+                        step (i + 1) (depth + 1) (if b = 123 then 2 else 4)
+                else
+                    let j = skipScalar buf i len key
+                    if j < 0 then -1
+                    elif depth = 0 then j
+                    else step j depth 1
+            elif state = 2 || state = 3 then
+                if state = 2 && b = 125 then
+                    let nextDepth = depth - 1
+                    if nextDepth = 0 then i + 1
+                    else step (i + 1) nextDepth 1
+                elif b = 34 then
+                    let (j, _, _) = Json.decodeJsonString buf i len key (Array.length key)
+                    if j < 0 then -1
+                    else
+                        let c = Json.skipWhitespace buf j len
+                        if c < len && Json.getByte buf c = 58 then
+                            step (c + 1) depth 0
+                        else -1
+                else -1
+            else
+                let top = Crypto.peek meta (STACK + depth - 1)
+                if b = 44 then
+                    step (i + 1) depth (if top = 1 then 3 else 0)
+                elif (b = 125 && top = 1) || (b = 93 && top = 2) then
+                    let nextDepth = depth - 1
+                    if nextDepth = 0 then i + 1
+                    else step (i + 1) nextDepth 1
+                else -1
+    step idx 0 0
+
+/// True when buf[idx..len) is exactly one JSON value with optional surrounding whitespace.
+let validDocument (buf: int array) (idx: int) (len: int) (key: int array) (meta: int array) : bool =
+    let e = skipValue buf idx len key meta
+    e >= 0 && Json.skipWhitespace buf e len = len
+
+/// For a validated document: index of the value of the last top-level member `name`,
+/// or -1 when the member is absent or the document is not an object.
+let findMember (buf: int array) (idx: int) (len: int) (name: string) (key: int array) (meta: int array) : int =
+    let rec scanMembers (i: int) (found: int) : int =
+        if i >= len || Json.getByte buf i <> 34 then found
+        else
+            let (j, keyLen, _) = Json.decodeJsonString buf i len key (Array.length key)
+            if j < 0 then found
+            else
+                let isName = bytesEqual key 0 keyLen name
+                let c = Json.skipWhitespace buf j len
+                let v = Json.skipWhitespace buf (c + 1) len
+                let nextFound = if isName then v else found
+                let e = skipValue buf v len key meta
+                if e < 0 then nextFound
+                else
+                    let n = Json.skipWhitespace buf e len
+                    if n < len && Json.getByte buf n = 44 then
+                        scanMembers (Json.skipWhitespace buf (n + 1) len) nextFound
+                    else
+                        nextFound
+    let first = Json.skipWhitespace buf idx len
+    if first < len && Json.getByte buf first = 123 then
+        scanMembers (Json.skipWhitespace buf (first + 1) len) (-1)
+    else
+        -1
+
+/// True when member `name` is a JSON string equal to `expected`.
+let memberStringEquals (buf: int array) (len: int) (name: string) (expected: string) (key: int array) (meta: int array) : bool =
+    let v = findMember buf 0 len name key meta
+    if v < 0 || Json.getByte buf v <> 34 then false
+    else
+        let (j, n, _) = Json.decodeJsonString buf v len key (Array.length key)
+        j >= 0 && bytesEqual key 0 n expected
+
+/// Value of a JSON string made only of decimal digits (1 to 18) with value > 0. Returns 0 otherwise.
+let stringMemberId (buf: int array) (idx: int) (len: int) (key: int array) : int =
+    if Json.getByte buf idx <> 34 then 0
+    else
+        let (j, n, _) = Json.decodeJsonString buf idx len key (Array.length key)
+        if j < 0 then 0 else parseId key 0 n
+
+/// Integer part of a JSON number at buf[idx]. Returns -1 when the value does not start with a digit.
+let parseUnsigned (buf: int array) (idx: int) (len: int) : int =
+    let rec loop (i: int) (v: int) (digits: int) : int =
+        if i < len && Json.getByte buf i >= 48 && Json.getByte buf i <= 57 then
+            let nextV = if digits < 18 then v * 10 + (Json.getByte buf i - 48) else v
+            loop (i + 1) nextV (digits + 1)
+        elif digits = 0 then -1
+        else v
+    loop idx 0 0
+
+// ---- whitespace trimming (ECMAScript String.prototype.trim set, UTF-8 encoded) ----
+
+/// Byte length of the whitespace character at buf[i], 0 when there is none.
+let wsAt (buf: int array) (i: int) (len: int) : int =
+    if i >= len then 0
+    else
+        let b0 = Json.getByte buf i
+        if (b0 >= 9 && b0 <= 13) || b0 = 32 then 1
+        elif b0 = 0xC2 && i + 1 < len && Json.getByte buf (i + 1) = 0xA0 then 2
+        elif i + 2 < len then
+            let b1 = Json.getByte buf (i + 1)
+            let b2 = Json.getByte buf (i + 2)
+            if b0 = 0xE1 && b1 = 0x9A && b2 = 0x80 then 3
+            elif b0 = 0xE2 && b1 = 0x80 && ((b2 >= 0x80 && b2 <= 0x8A) || b2 = 0xA8 || b2 = 0xA9 || b2 = 0xAF) then 3
+            elif b0 = 0xE2 && b1 = 0x81 && b2 = 0x9F then 3
+            elif b0 = 0xE3 && b1 = 0x80 && b2 = 0x80 then 3
+            elif b0 = 0xEF && b1 = 0xBB && b2 = 0xBF then 3
+            else 0
+        else 0
+
+/// Byte length of the whitespace character ending at buf[endIdx - 1], not reading below `start`.
+let wsBefore (buf: int array) (start: int) (endIdx: int) : int =
+    if endIdx - 1 >= start && wsAt buf (endIdx - 1) endIdx = 1 then 1
+    elif endIdx - 2 >= start && wsAt buf (endIdx - 2) endIdx = 2 then 2
+    elif endIdx - 3 >= start && wsAt buf (endIdx - 3) endIdx = 3 then 3
+    else 0
+
+/// Trims body[0..len) in place. Returns (byte length, code-point count) after trimming.
+/// The content is shifted to index 0 because sqlite3_bind_blob addresses the view from its first element.
+let trimBody (body: int array) (len: int) (cps: int) : (int * int) =
+    let rec trimLeading (s: int) (count: int) : (int * int) =
+        let w = wsAt body s len
+        if w > 0 then trimLeading (s + w) (count - 1)
+        else (s, count)
+    let rec trimTrailing (s: int) (e: int) (count: int) : (int * int) =
+        let w = wsBefore body s e
+        if w > 0 then trimTrailing s (e - w) (count - 1)
+        else (e, count)
+    let (s, midCps) = trimLeading 0 cps
+    let (e, finalCps) = trimTrailing s len midCps
+    if s > 0 && e > s then Crypto.copy body s body 0 (e - s)
+    (e - s, finalCps)
+
+// ---- response assembly ----
+
+let appendCrlf (tx: int array) (cap: int) (pos: int) : int =
+    let p1 = Json.appendByte tx cap pos 13
+    Json.appendByte tx cap p1 10
+
+let reason (code: int) : string =
+    if code = 200 then "200 OK"
+    elif code = 201 then "201 Created"
+    elif code = 400 then "400 Bad Request"
+    elif code = 401 then "401 Unauthorized"
+    elif code = 404 then "404 Not Found"
+    elif code = 503 then "503 Service Unavailable"
+    else "500 Internal Server Error"
+
+/// Writes the status line and headers at tx[0..). Returns the body start.
+/// Content-Length is a fixed six-digit field at [bodyStart - 10, bodyStart - 4), filled by finishResponse.
+let beginResponse (tx: int array) (cap: int) (code: int) (keep: bool) : int =
+    let p0 = Json.appendLiteralBytes tx cap 0 "HTTP/1.1 "
+    let p1 = Json.appendLiteralBytes tx cap p0 (reason code)
+    let p2 = appendCrlf tx cap p1
+    let p3 = Json.appendLiteralBytes tx cap p2 "Content-Type: application/json"
+    let p4 = appendCrlf tx cap p3
+    let p5 =
+        if keep then p4
+        else
+            let q1 = Json.appendLiteralBytes tx cap p4 "Connection: close"
+            appendCrlf tx cap q1
+    let p6 = Json.appendLiteralBytes tx cap p5 "Content-Length: 000000"
+    let p7 = appendCrlf tx cap p6
+    appendCrlf tx cap p7
+
+/// Fills Content-Length. Returns the total response length or -1.
+let finishResponse (tx: int array) (bodyStart: int) (endPos: int) : int =
+    if bodyStart < 10 || endPos < bodyStart || endPos - bodyStart > 999999 then -1
+    else
+        let rec writeDigits (n: int) (i: int) (k: int) : unit =
+            if k < 6 then
+                Crypto.poke tx i (48 + n % 10)
+                writeDigits (n / 10) (i - 1) (k + 1)
+        writeDigits (endPos - bodyStart) (bodyStart - 5) 0
+        endPos
+
+let errorResponse (tx: int array) (cap: int) (code: int) (keep: bool) (msg: string) : int =
+    let b = beginResponse tx cap code keep
+    let p1 = Database.appendKey tx cap b 123 "error"
+    let p2 = Json.appendQuotedString tx cap p1 msg
+    let p3 = Json.appendByte tx cap p2 125
+    finishResponse tx b p3
+
+/// Finishes a response; a buffer overflow during assembly becomes 500.
+let complete (tx: int array) (cap: int) (bodyStart: int) (endPos: int) (keep: bool) : int =
+    let n = finishResponse tx bodyStart endPos
+    if n > 0 then n else errorResponse tx cap 500 keep "internal server error"
+
+// ---- authentication ----
+
+/// Validates `Authorization: Bearer <jwt>`.
+/// Returns 0 on success (meta[M_USER] = user id, name[0..meta[M_NAMELEN]) = username),
+/// 1 missing bearer token, 2 invalid or expired token, 3 invalid token payload.
+/// The MAC is computed for every request; no verification result is kept.
+let authenticate (buf: int array) (meta: int array) (now: int) (st: int array) (pads: int array) (work: int array) (seg: int array) (key: int array) (name: int array) : int =
+    let a0 = Crypto.peek meta M_AUTH
+    let a1 = Crypto.peek meta M_AUTHEND
+    if a0 < 0 || a1 - a0 < 7 || not (bytesEqual buf a0 7 "Bearer ") then 1
+    else
+        let t0 = a0 + 7
+        let dot1 = findByte buf t0 a1 46
+        let dot2 = if dot1 >= 0 then findByte buf (dot1 + 1) a1 46 else -1
+        let dot3 = if dot2 >= 0 then findByte buf (dot2 + 1) a1 46 else -1
+        if dot1 < 0 || dot2 < 0 || dot3 >= 0 || a1 - t0 > MAX_TOKEN then 2
+        else
+            let segCap = Array.length seg
+            let hdrLen = Crypto.b64urlDecode buf t0 (dot1 - t0) seg 0 segCap
+            if hdrLen <= 0 || not (validDocument seg 0 hdrLen key meta) then 2
+            elif not (memberStringEquals seg hdrLen "alg" "HS256" key meta) then 2
+            elif not (Crypto.verifyHs256 st pads work buf t0 dot2 a1) then 2
+            else
+                let payLen = Crypto.b64urlDecode buf (dot1 + 1) (dot2 - dot1 - 1) seg 0 segCap
+                if payLen <= 0 || not (validDocument seg 0 payLen key meta) then 2
+                else
+                    let expIdx = findMember seg 0 payLen "exp" key meta
+                    let exp = if expIdx >= 0 then parseUnsigned seg expIdx payLen else 0
+                    if expIdx >= 0 && exp <= now then 2
+                    else
+                        let subIdx = findMember seg 0 payLen "sub" key meta
+                        let userId = if subIdx >= 0 then stringMemberId seg subIdx payLen key else 0
+                        let nameIdx = findMember seg 0 payLen "username" key meta
+                        if userId <= 0 || nameIdx < 0 || Json.getByte seg nameIdx <> 34 then 3
+                        else
+                            let (j, n, _) = Json.decodeJsonString seg nameIdx payLen name (Array.length name)
+                            if j < 0 then 3
+                            else
+                                Crypto.poke meta M_USER userId
+                                Crypto.poke meta M_NAMELEN n
+                                0
+
+let authFailure (tx: int array) (cap: int) (keep: bool) (code: int) : int =
+    if code = 1 then errorResponse tx cap 401 keep "missing bearer token"
+    elif code = 2 then errorResponse tx cap 401 keep "invalid or expired token"
+    else errorResponse tx cap 401 keep "invalid token payload"
+
+// ---- route handlers ----
+
+let respondHealth (tx: int array) (cap: int) (keep: bool) (uptime: int) (stmts: option<CHandle<sqlite3_stmt>> array) : int =
+    if Database.health stmts = 200 then
+        let b = beginResponse tx cap 200 keep
+        let p1 = Database.appendKey tx cap b 123 "status"
+        let p2 = Json.appendQuotedString tx cap p1 "ok"
+        let p3 = Database.appendKey tx cap p2 44 "db"
+        let p4 = Json.appendQuotedString tx cap p3 "ok"
+        let p5 = Database.appendKey tx cap p4 44 "uptime_s"
+        let p6 = Json.appendInt64 tx cap p5 (if uptime < 0 then 0 else uptime)
+        let p7 = Json.appendByte tx cap p6 125
+        complete tx cap b p7 keep
+    else
+        let b = beginResponse tx cap 503 keep
+        let p1 = Database.appendKey tx cap b 123 "status"
+        let p2 = Json.appendQuotedString tx cap p1 "degraded"
+        let p3 = Database.appendKey tx cap p2 44 "db"
+        let p4 = Json.appendQuotedString tx cap p3 "unreachable"
+        let p5 = Database.appendKey tx cap p4 44 "error"
+        let p6 = Json.appendQuotedString tx cap p5 "database unavailable"
+        let p7 = Json.appendByte tx cap p6 125
+        complete tx cap b p7 keep
+
+let respondPost (buf: int array) (idStart: int) (idEnd: int) (tx: int array) (cap: int) (keep: bool) (stmts: option<CHandle<sqlite3_stmt>> array) : int =
+    let id = parseId buf idStart idEnd
+    if id <= 0 then errorResponse tx cap 400 keep "invalid post id"
+    else
+        let b = beginResponse tx cap 200 keep
+        let q = Database.getPost stmts id tx cap b
+        if q >= 0 then complete tx cap b q keep
+        elif q = -2 then errorResponse tx cap 404 keep "post not found"
+        else errorResponse tx cap 500 keep "internal server error"
+
+/// POST /posts. Order: authentication, JSON validity, `body` presence and type, trimmed length, insert.
+let respondCreate (buf: int array) (meta: int array) (tx: int array) (cap: int) (keep: bool) (now: int)
+                  (stmts: option<CHandle<sqlite3_stmt>> array)
+                  (st: int array) (pads: int array) (work: int array)
+                  (seg: int array) (key: int array) (name: int array) (body: int array) : int =
+    let auth = authenticate buf meta now st pads work seg key name
+    if auth <> 0 then authFailure tx cap keep auth
+    else
+        let bs = Crypto.peek meta M_BODY
+        let be = bs + Crypto.peek meta M_BODYLEN
+        if not (validDocument buf bs be key meta) then errorResponse tx cap 400 keep "malformed JSON body"
+        else
+            let v = findMember buf bs be "body" key meta
+            if v < 0 || Json.getByte buf v <> 34 then errorResponse tx cap 400 keep "body is required"
+            else
+                let (j, rawLen, rawCps) = Json.decodeJsonString buf v be body (Array.length body)
+                if j < 0 then errorResponse tx cap 500 keep "internal server error"
+                else
+                    let (n, cps) = trimBody body rawLen rawCps
+                    if n <= 0 then errorResponse tx cap 400 keep "body is required"
+                    elif cps > 500 then errorResponse tx cap 400 keep "body must be at most 500 characters"
+                    else
+                        let b = beginResponse tx cap 201 keep
+                        let q = Database.createPost stmts (Crypto.peek meta M_USER) body n name (Crypto.peek meta M_NAMELEN) tx cap b
+                        if q >= 0 then complete tx cap b q keep
+                        else errorResponse tx cap 500 keep "internal server error"
+
+/// POST /posts/:id/like. Authentication runs before the id is parsed.
+let respondLike (buf: int array) (meta: int array) (idStart: int) (idEnd: int) (tx: int array) (cap: int) (keep: bool) (now: int)
+                (db: CHandle<sqlite3>) (stmts: option<CHandle<sqlite3_stmt>> array)
+                (st: int array) (pads: int array) (work: int array)
+                (seg: int array) (key: int array) (name: int array) : int =
+    let auth = authenticate buf meta now st pads work seg key name
+    if auth <> 0 then authFailure tx cap keep auth
+    else
+        let id = parseId buf idStart idEnd
+        if id <= 0 then errorResponse tx cap 400 keep "invalid post id"
+        else
+            let r = Database.like stmts db (Crypto.peek meta M_USER) id
+            if r = 201 || r = 200 then
+                let b = beginResponse tx cap r keep
+                let p1 = Database.appendKey tx cap b 123 "liked"
+                let p2 = Json.appendLiteralBytes tx cap p1 "true"
+                let p3 = Database.appendKey tx cap p2 44 "already_liked"
+                let p4 = Json.appendLiteralBytes tx cap p3 (if r = 201 then "false" else "true")
+                let p5 = Database.appendKey tx cap p4 44 "post_id"
+                let p6 = Json.appendInt64 tx cap p5 id
+                let p7 = Json.appendByte tx cap p6 125
+                complete tx cap b p7 keep
+            elif r = 404 then errorResponse tx cap 404 keep "post not found"
+            else errorResponse tx cap 500 keep "internal server error"
+
+/// Routes the request framed in `meta` and writes the full response at tx[0..). Returns its length.
+let handle (buf: int array) (meta: int array) (tx: int array) (cap: int) (now: int) (uptime: int)
+           (db: CHandle<sqlite3>) (stmts: option<CHandle<sqlite3_stmt>> array)
+           (st: int array) (pads: int array) (work: int array)
+           (seg: int array) (key: int array) (name: int array) (body: int array) : int =
+    let methodCode = Crypto.peek meta M_METHOD
+    let ps = Crypto.peek meta M_PATH
+    let pe = Crypto.peek meta M_PATHEND
+    let keep = Crypto.peek meta M_KEEP = 1
+    let n = pe - ps
+    if methodCode = 1 && bytesEqual buf ps n "/feed" then
+        let b = beginResponse tx cap 200 keep
+        let q = Database.feed stmts tx cap b
+        if q >= 0 then complete tx cap b q keep
+        else errorResponse tx cap 500 keep "internal server error"
+    elif methodCode = 1 && bytesEqual buf ps n "/health" then
+        respondHealth tx cap keep uptime stmts
+    elif methodCode = 1 && n >= 7 && bytesEqual buf ps 7 "/posts/" then
+        respondPost buf (ps + 7) pe tx cap keep stmts
+    elif methodCode = 2 && bytesEqual buf ps n "/posts" then
+        respondCreate buf meta tx cap keep now stmts st pads work seg key name body
+    elif methodCode = 2 && n >= 12 && bytesEqual buf ps 7 "/posts/" && bytesEqual buf (pe - 5) 5 "/like" then
+        respondLike buf meta (ps + 7) (pe - 5) tx cap keep now db stmts st pads work seg key name
+    else
+        errorResponse tx cap 404 keep "not found"

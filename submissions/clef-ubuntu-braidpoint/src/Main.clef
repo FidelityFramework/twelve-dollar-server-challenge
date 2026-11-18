@@ -1,0 +1,272 @@
+/// Process entry: configuration, database, listener and a single-threaded poll loop.
+/// Connection table: fds[0] is the listener; fds[1..n] are connections, kept dense by swap-removal.
+/// conn[i*3] = stash slot or -1, conn[i*3+1] = stashed byte count, conn[i*3+2] = 1 after "100 Continue" was sent.
+/// ctl[0] = connection count, ctl[1] = number of free stash slots.
+module ChallengeServer.Main
+
+open Fidelity.Libc.Types
+open Fidelity.Libc.Socket
+open Fidelity.Libc.IO
+open Fidelity.Libc.Process
+open Fidelity.SQLite.Types
+open Fidelity.Data.JSON
+open ChallengeServer
+
+let MAX_CONN = 4096
+let RX_CAP = 24576
+let TX_CAP = 131072
+let STASH_SLOTS = 64
+let POLLIN = 1
+let POLL_ERR_OR_NVAL = 40
+let MSG_DONTWAIT = 64
+let MSG_NOSIGNAL = 16384
+
+let inline drop (x: int) : unit = ()
+
+/// Sends tx[0..len). The first attempt is non-blocking. A short or refused send shifts the
+/// remainder to index 0 and completes with blocking sends, so `tx` is not reused before
+/// the response is fully written. Returns false when the connection must be closed.
+let sendAll (fd: int) (tx: int array) (len: int) : bool =
+    let view = ReadOnlyView.ofArray tx
+    if len <= 0 || len > ReadOnlyView.length view then false
+    else
+        let rec sendRemaining (start: int) (remaining: int) : bool =
+            if remaining <= 0 then true
+            else
+                if start > 0 then Crypto.copy tx start tx 0 remaining
+                let m = send fd view remaining MSG_NOSIGNAL
+                if m <= 0 then false
+                else sendRemaining m (remaining - m)
+        let first = send fd view len (MSG_DONTWAIT ||| MSG_NOSIGNAL)
+        if first = len then true
+        else
+            let start = if first > 0 then first else 0
+            sendRemaining start (len - start)
+
+/// Handles every complete request in buf[baseIdx..baseIdx+len).
+/// Returns the bytes consumed, or -1 when the connection must be closed.
+let drain (fd: int) (buf: int array) (baseIdx: int) (len: int) (conn: int array) (flagIdx: int)
+          (tx: int array) (startTime: int) (db: CHandle<sqlite3>) (stmts: option<CHandle<sqlite3_stmt>> array)
+          (st: int array) (pads: int array) (work: int array)
+          (meta: int array) (seg: int array) (key: int array) (name: int array) (body: int array) : int =
+    let cap = Array.length tx
+    let endIdx = baseIdx + len
+    let rec drainLoop (used: int) : int =
+        if used >= len then used
+        else
+            let r = Http.parseRequest buf (baseIdx + used) endIdx meta
+            if r = -1 then
+                if Crypto.peek meta Http.M_EXPECT = 1 && Crypto.peek conn flagIdx = 0 then
+                    let p1 = Json.appendLiteralBytes tx cap 0 "HTTP/1.1 100 Continue"
+                    let p2 = Http.appendCrlf tx cap p1
+                    let n = Http.appendCrlf tx cap p2
+                    let sent = sendAll fd tx n
+                    Crypto.poke conn flagIdx 1
+                    if sent then used else -1
+                else
+                    used
+            elif r < 0 then
+                let n = Http.errorResponse tx cap 400 false "bad request"
+                drop (if sendAll fd tx n then 1 else 0)
+                -1
+            else
+                let now = time None
+                let n = Http.handle buf meta tx cap now (now - startTime) db stmts st pads work seg key name body
+                if n <= 0 || not (sendAll fd tx n) then -1
+                elif Crypto.peek meta Http.M_KEEP = 0 then -1
+                else
+                    Crypto.poke conn flagIdx 0
+                    drainLoop (used + r)
+    drainLoop 0
+
+/// Closes connection i and moves the last table entry into its position.
+let closeConn (fds: pollfd array) (conn: int array) (free: int array) (ctl: int array) (i: int) : unit =
+    let n = Crypto.peek ctl 0
+    if i >= 1 && i <= n && n < Array.length fds then
+        let pf = Array.get fds i
+        drop (close pf.fd)
+        let slot = Crypto.peek conn (i * 3)
+        if slot >= 0 then
+            let top = Crypto.peek ctl 1
+            Crypto.poke free top slot
+            Crypto.poke ctl 1 (top + 1)
+        if i < n then
+            Array.set fds i (Array.get fds n)
+            Crypto.poke conn (i * 3) (Crypto.peek conn (n * 3))
+            Crypto.poke conn (i * 3 + 1) (Crypto.peek conn (n * 3 + 1))
+            Crypto.poke conn (i * 3 + 2) (Crypto.peek conn (n * 3 + 2))
+        Crypto.poke ctl 0 (n - 1)
+
+/// Reads from connection i and serves the requests that are complete.
+/// A request that arrives in one recv is parsed in place in `rx`. An incomplete request is
+/// copied into a stash slot and extended by later reads. Returns false when the connection must be closed.
+let onReadable (i: int) (fds: pollfd array) (conn: int array) (free: int array) (ctl: int array)
+               (rx: int array) (stash: int array) (tx: int array)
+               (startTime: int) (db: CHandle<sqlite3>) (stmts: option<CHandle<sqlite3_stmt>> array)
+               (st: int array) (pads: int array) (work: int array)
+               (meta: int array) (seg: int array) (key: int array) (name: int array) (body: int array) : bool =
+    let pf = Array.get fds i
+    let n = recv pf.fd rx RX_CAP MSG_DONTWAIT
+    if n = 0 then false
+    elif n < 0 then true
+    else
+        let slot = Crypto.peek conn (i * 3)
+        if slot < 0 then
+            let used = drain pf.fd rx 0 n conn (i * 3 + 2) tx startTime db stmts st pads work meta seg key name body
+            if used < 0 then false
+            elif used = n then true
+            else
+                let top = Crypto.peek ctl 1
+                if top <= 0 then false
+                else
+                    let s = Crypto.peek free (top - 1)
+                    Crypto.poke ctl 1 (top - 1)
+                    Crypto.copy rx used stash (s * RX_CAP) (n - used)
+                    Crypto.poke conn (i * 3) s
+                    Crypto.poke conn (i * 3 + 1) (n - used)
+                    true
+        else
+            let have = Crypto.peek conn (i * 3 + 1)
+            if have + n > RX_CAP then false
+            else
+                let b = slot * RX_CAP
+                Crypto.copy rx 0 stash (b + have) n
+                let total = have + n
+                let used = drain pf.fd stash b total conn (i * 3 + 2) tx startTime db stmts st pads work meta seg key name body
+                if used < 0 then false
+                elif used = total then
+                    let top = Crypto.peek ctl 1
+                    Crypto.poke free top slot
+                    Crypto.poke ctl 1 (top + 1)
+                    Crypto.poke conn (i * 3) (-1)
+                    Crypto.poke conn (i * 3 + 1) 0
+                    true
+                else
+                    if used > 0 then Crypto.copy stash (b + used) stash b (total - used)
+                    Crypto.poke conn (i * 3 + 1) (total - used)
+                    true
+
+/// Accepts up to 64 pending connections. The listener is non-blocking, so accept returns -1 when the queue is empty.
+let acceptAll (lfd: int) (fds: pollfd array) (conn: int array) (ctl: int array) (one: int array) : unit =
+    let rec acceptLoop (k: int) : unit =
+        if k < 64 then
+            let cfd = accept lfd None None
+            if cfd >= 0 then
+                let n = Crypto.peek ctl 0
+                if n + 1 >= Array.length fds then drop (close cfd)
+                else
+                    drop (setsockopt cfd 6 1 (ReadOnlyView.ofArray one) 4)
+                    let i = n + 1
+                    Array.set fds i { fd = cfd; events = POLLIN; revents = 0 }
+                    Crypto.poke conn (i * 3) (-1)
+                    Crypto.poke conn (i * 3 + 1) 0
+                    Crypto.poke conn (i * 3 + 2) 0
+                    Crypto.poke ctl 0 i
+                acceptLoop (k + 1)
+    acceptLoop 0
+
+/// AF_INET stream socket, SOCK_NONBLOCK | SOCK_CLOEXEC, SO_REUSEADDR, bound to `addr`. Returns the fd or -1.
+let listenOn (addr: int array) (one: int array) : int =
+    let lfd = socket 2 526337 0
+    if lfd < 0 then -1
+    else
+        let r1 = setsockopt lfd 1 2 (ReadOnlyView.ofArray one) 4
+        let r2 = if r1 = 0 then bind lfd addr 16 else -1
+        let r3 = if r2 = 0 then listen lfd 1024 else -1
+        if r3 = 0 then lfd
+        else
+            drop (close lfd)
+            -1
+
+/// Poll loop. Connections are visited in descending index order so that swap-removal
+/// never moves an unvisited entry. New connections are appended after the visit.
+let serve (lfd: int) (startTime: int) (db: CHandle<sqlite3>) (stmts: option<CHandle<sqlite3_stmt>> array)
+          (st: int array) (pads: int array) (work: int array) (one: int array) : int =
+    let fds: pollfd array = Array.zeroCreate (MAX_CONN + 1)
+    let conn: int array = Array.zeroCreate ((MAX_CONN + 1) * 3)
+    let free: int array = Array.zeroCreate STASH_SLOTS
+    let ctl: int array = Array.zeroCreate 2
+    let stash: int array = Array.zeroCreate (STASH_SLOTS * RX_CAP)
+    let rx: int array = Array.zeroCreate RX_CAP
+    let tx: int array = Array.zeroCreate TX_CAP
+    let meta: int array = Array.zeroCreate Http.META_LEN
+    let seg: int array = Array.zeroCreate 4096
+    let key: int array = Array.zeroCreate RX_CAP
+    let name: int array = Array.zeroCreate 4096
+    let body: int array = Array.zeroCreate RX_CAP
+    let rec initFree (s: int) : unit =
+        if s < STASH_SLOTS then
+            Crypto.poke free s s
+            initFree (s + 1)
+    let rec visitConns (i: int) : unit =
+        if i >= 1 then
+            let pf = Array.get fds i
+            let ev = pf.revents
+            if ev <> 0 then
+                let alive =
+                    if (ev &&& POLL_ERR_OR_NVAL) <> 0 then false
+                    elif (ev &&& POLLIN) <> 0 then
+                        onReadable i fds conn free ctl rx stash tx startTime db stmts st pads work meta seg key name body
+                    else false
+                if not alive then closeConn fds conn free ctl i
+            visitConns (i - 1)
+    let rec pollLoop () : unit =
+        let n = Crypto.peek ctl 0
+        let ready = if n + 1 <= Array.length fds then poll fds (n + 1) (-1) else -1
+        if ready > 0 then
+            visitConns n
+            let listener = Array.get fds 0
+            if (listener.revents &&& POLL_ERR_OR_NVAL) = 0 then
+                if (listener.revents &&& POLLIN) <> 0 then acceptAll lfd fds conn ctl one
+                pollLoop ()
+        else
+            pollLoop ()
+    initFree 0
+    Crypto.poke ctl 1 STASH_SLOTS
+    Array.set fds 0 { fd = lfd; events = POLLIN; revents = 0 }
+    pollLoop ()
+    drop (Database.closeDatabase db stmts)
+    drop (close lfd)
+    1
+
+/// Exit codes: 0 verify-proofs-only self-check, 2 configuration, 3 database, 4 key setup, 5 listener, 1 listener failure while serving.
+[<EntryPoint>]
+let main _ =
+    let env: int array = Array.zeroCreate 262144
+    let secret: int array = Array.zeroCreate 256
+    let path: int array = Array.zeroCreate 4096
+    let addr: int array = Array.zeroCreate 16
+    let one: int array = Array.zeroCreate 4
+    Crypto.poke one 0 1
+    let envLen = Env.readEnvironment env
+    if envLen > 0 && Env.isVerifyProofsOnly env envLen then
+        let dbSlot: option<CHandle<sqlite3>> array = Array.zeroCreate 1
+        let slot: option<CHandle<sqlite3_stmt>> array = Array.zeroCreate 1
+        Database.verifyProofsSelfCheck dbSlot slot
+    else
+        let secretLen = if envLen > 0 then Env.copyValue env envLen "JWT_SECRET" secret 256 else -1
+        let pathLen = if envLen > 0 then Env.copyValue env envLen "SQLITE_PATH" path 4096 else -1
+        if secretLen <= 0 || pathLen <= 0 then 2
+        else
+            Env.sockaddr env envLen (Env.port env envLen) addr
+            let dbSlot: option<CHandle<sqlite3>> array = Array.zeroCreate 1
+            let slot: option<CHandle<sqlite3_stmt>> array = Array.zeroCreate 1
+            let stmts: option<CHandle<sqlite3_stmt>> array = Array.zeroCreate Database.STATEMENT_COUNT
+            if Database.openDatabase path pathLen dbSlot slot stmts <> 0 then 3
+            else
+                match Array.get dbSlot 0 with
+                | None -> 3
+                | Some db ->
+                    let st: int array = Array.zeroCreate Crypto.ST_LEN
+                    let pads: int array = Array.zeroCreate Crypto.PADS_LEN
+                    let work: int array = Array.zeroCreate 4608
+                    Crypto.initConstants st
+                    if not (Crypto.initKey st work secret secretLen pads) then
+                        drop (Database.closeDatabase db stmts)
+                        4
+                    else
+                        let lfd = listenOn addr one
+                        if lfd < 0 then
+                            drop (Database.closeDatabase db stmts)
+                            5
+                        else serve lfd (time None) db stmts st pads work one

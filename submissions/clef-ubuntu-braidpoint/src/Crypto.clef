@@ -1,0 +1,271 @@
+/// SHA-256, HMAC-SHA256, base64url decoding and constant-time comparison over `int array` byte buffers.
+/// `st` (136 words): K at 0..63, message schedule at 64..127, hash state at 128..135.
+/// `pads` (320 bytes): ipad 0..63, opad 64..127, key block 128..191, computed MAC 192..223, decoded signature 256..319.
+module ChallengeServer.Crypto
+
+let ST_LEN = 136
+let PADS_LEN = 320
+let P_OPAD = 64
+let P_KEY = 128
+let P_MAC = 192
+let P_SIG = 256
+let private WORD_MODULUS = 4294967296
+let private WORD_MASK = 4294967295
+
+let inline peek (a: int array) (i: int) : int =
+    if i >= 0 && i < Array.length a then Array.get a i else 0
+
+let inline poke (a: int array) (i: int) (v: int) : unit =
+    if i >= 0 && i < Array.length a then Array.set a i v
+
+/// Ascending copy; safe for overlapping ranges when dstOff <= srcOff.
+let copy (src: int array) (srcOff: int) (dst: int array) (dstOff: int) (n: int) : unit =
+    let rec step (i: int) : unit =
+        if i < n then
+            poke dst (dstOff + i) (peek src (srcOff + i))
+            step (i + 1)
+    step 0
+
+let inline xor (a: int) (b: int) : int = (a ||| b) - (a &&& b)
+
+let inline m32 (x: int) : int = x % WORD_MODULUS
+
+let inline rotr (x: int) (n: int) : int =
+    (x >>> n) ||| ((x <<< (32 - n)) % WORD_MODULUS)
+
+let initConstants (st: int array) : unit =
+    poke st 0 1116352408
+    poke st 1 1899447441
+    poke st 2 3049323471
+    poke st 3 3921009573
+    poke st 4 961987163
+    poke st 5 1508970993
+    poke st 6 2453635748
+    poke st 7 2870763221
+    poke st 8 3624381080
+    poke st 9 310598401
+    poke st 10 607225278
+    poke st 11 1426881987
+    poke st 12 1925078388
+    poke st 13 2162078206
+    poke st 14 2614888103
+    poke st 15 3248222580
+    poke st 16 3835390401
+    poke st 17 4022224774
+    poke st 18 264347078
+    poke st 19 604807628
+    poke st 20 770255983
+    poke st 21 1249150122
+    poke st 22 1555081692
+    poke st 23 1996064986
+    poke st 24 2554220882
+    poke st 25 2821834349
+    poke st 26 2952996808
+    poke st 27 3210313671
+    poke st 28 3336571891
+    poke st 29 3584528711
+    poke st 30 113926993
+    poke st 31 338241895
+    poke st 32 666307205
+    poke st 33 773529912
+    poke st 34 1294757372
+    poke st 35 1396182291
+    poke st 36 1695183700
+    poke st 37 1986661051
+    poke st 38 2177026350
+    poke st 39 2456956037
+    poke st 40 2730485921
+    poke st 41 2820302411
+    poke st 42 3259730800
+    poke st 43 3345764771
+    poke st 44 3516065817
+    poke st 45 3600352804
+    poke st 46 4094571909
+    poke st 47 275423344
+    poke st 48 430227734
+    poke st 49 506948616
+    poke st 50 659060556
+    poke st 51 883997877
+    poke st 52 958139571
+    poke st 53 1322822218
+    poke st 54 1537002063
+    poke st 55 1747873779
+    poke st 56 1955562222
+    poke st 57 2024104815
+    poke st 58 2227730452
+    poke st 59 2361852424
+    poke st 60 2428436474
+    poke st 61 2756734187
+    poke st 62 3204031479
+    poke st 63 3329325298
+
+let initState (st: int array) : unit =
+    poke st 128 1779033703
+    poke st 129 3144134277
+    poke st 130 1013904242
+    poke st 131 2773480762
+    poke st 132 1359893119
+    poke st 133 2600822924
+    poke st 134 528734635
+    poke st 135 1541459225
+
+/// One SHA-256 compression over blk[off..off+64).
+let compress (st: int array) (blk: int array) (off: int) : unit =
+    let rec loadWords (t: int) : unit =
+        if t < 16 then
+            let j = off + t * 4
+            let v =
+                (peek blk j &&& 255) * 16777216
+                + (peek blk (j + 1) &&& 255) * 65536
+                + (peek blk (j + 2) &&& 255) * 256
+                + (peek blk (j + 3) &&& 255)
+            poke st (64 + t) v
+            loadWords (t + 1)
+    let rec expandWords (t: int) : unit =
+        if t < 64 then
+            let w15 = peek st (64 + t - 15)
+            let w2 = peek st (64 + t - 2)
+            let s0 = xor (xor (rotr w15 7) (rotr w15 18)) (w15 >>> 3)
+            let s1 = xor (xor (rotr w2 17) (rotr w2 19)) (w2 >>> 10)
+            poke st (64 + t) (m32 (peek st (64 + t - 16) + s0 + peek st (64 + t - 7) + s1))
+            expandWords (t + 1)
+    let rec rounds (t: int) (a: int) (b: int) (c: int) (d: int) (e: int) (f: int) (g: int) (h: int) : unit =
+        if t >= 64 then
+            poke st 128 (m32 (peek st 128 + a))
+            poke st 129 (m32 (peek st 129 + b))
+            poke st 130 (m32 (peek st 130 + c))
+            poke st 131 (m32 (peek st 131 + d))
+            poke st 132 (m32 (peek st 132 + e))
+            poke st 133 (m32 (peek st 133 + f))
+            poke st 134 (m32 (peek st 134 + g))
+            poke st 135 (m32 (peek st 135 + h))
+        else
+            let bigS1 = xor (xor (rotr e 6) (rotr e 11)) (rotr e 25)
+            let ch = xor (e &&& f) ((WORD_MASK - e) &&& g)
+            let t1 = m32 (h + bigS1 + ch + peek st t + peek st (64 + t))
+            let bigS0 = xor (xor (rotr a 2) (rotr a 13)) (rotr a 22)
+            let maj = (a &&& b) ||| (c &&& (a ||| b))
+            let t2 = m32 (bigS0 + maj)
+            rounds (t + 1) (m32 (t1 + t2)) a b c (m32 (d + t1)) e f g
+    loadWords 0
+    expandWords 16
+    rounds 0 (peek st 128) (peek st 129) (peek st 130) (peek st 131) (peek st 132) (peek st 133) (peek st 134) (peek st 135)
+
+/// Hashes data[0..len). Pads in place, so `data` needs ((len + 8) / 64 + 1) * 64 elements.
+/// Writes 32 digest bytes to out[outOff..outOff+32).
+let sha256 (st: int array) (data: int array) (len: int) (out: int array) (outOff: int) : bool =
+    let total = ((len + 8) / 64 + 1) * 64
+    if len < 0 || total > Array.length data then false
+    else
+        let rec zeroPad (i: int) : unit =
+            if i < total - 4 then
+                poke data i 0
+                zeroPad (i + 1)
+        let rec compressBlocks (off: int) : unit =
+            if off < total then
+                compress st data off
+                compressBlocks (off + 64)
+        let rec writeDigest (j: int) : unit =
+            if j < 8 then
+                let v = peek st (128 + j)
+                poke out (outOff + j * 4) ((v >>> 24) &&& 255)
+                poke out (outOff + j * 4 + 1) ((v >>> 16) &&& 255)
+                poke out (outOff + j * 4 + 2) ((v >>> 8) &&& 255)
+                poke out (outOff + j * 4 + 3) (v &&& 255)
+                writeDigest (j + 1)
+        poke data len 128
+        zeroPad (len + 1)
+        let bits = len * 8
+        poke data (total - 4) ((bits >>> 24) &&& 255)
+        poke data (total - 3) ((bits >>> 16) &&& 255)
+        poke data (total - 2) ((bits >>> 8) &&& 255)
+        poke data (total - 1) (bits &&& 255)
+        initState st
+        compressBlocks 0
+        writeDigest 0
+        true
+
+/// Derives the HMAC inner and outer pad blocks from the secret. Runs once at startup.
+let initKey (st: int array) (work: int array) (secret: int array) (secretLen: int) (pads: int array) : bool =
+    let rec clearKey (i: int) : unit =
+        if i < 64 then
+            poke pads (P_KEY + i) 0
+            clearKey (i + 1)
+    let rec fillPads (i: int) : unit =
+        if i < 64 then
+            let kb = peek pads (P_KEY + i) &&& 255
+            poke pads i (xor kb 54)
+            poke pads (P_OPAD + i) (xor kb 92)
+            fillPads (i + 1)
+    clearKey 0
+    let ok =
+        if secretLen <= 0 || Array.length pads < PADS_LEN then false
+        elif secretLen > 64 then
+            copy secret 0 work 0 secretLen
+            sha256 st work secretLen pads P_KEY
+        else
+            copy secret 0 pads P_KEY secretLen
+            true
+    fillPads 0
+    ok
+
+/// HMAC-SHA256 over msg[off..off+len). Result at pads[P_MAC..P_MAC+32).
+/// `work` needs 64 + len + 72 elements.
+let hmacSha256 (st: int array) (pads: int array) (work: int array) (msg: int array) (off: int) (len: int) : bool =
+    if len < 0 || 64 + len + 72 > Array.length work then false
+    else
+        copy pads 0 work 0 64
+        copy msg off work 64 len
+        let innerOk = sha256 st work (64 + len) pads P_MAC
+        copy pads P_OPAD work 0 64
+        copy pads P_MAC work 64 32
+        let outerOk = sha256 st work 96 pads P_MAC
+        innerOk && outerOk
+
+let b64Value (c: int) : int =
+    if c >= 65 && c <= 90 then c - 65
+    elif c >= 97 && c <= 122 then c - 71
+    elif c >= 48 && c <= 57 then c + 4
+    elif c = 45 then 62
+    elif c = 95 then 63
+    else -1
+
+/// Decodes unpadded base64url src[off..off+len) into dst[dstOff..). Returns the byte count or -1.
+let b64urlDecode (src: int array) (off: int) (len: int) (dst: int array) (dstOff: int) (dstCap: int) : int =
+    let rem = len % 4
+    if len < 0 || rem = 1 then -1
+    else
+        let outLen = (len / 4) * 3 + (if rem = 2 then 1 elif rem = 3 then 2 else 0)
+        if outLen > dstCap || dstOff + outLen > Array.length dst then -1
+        else
+            let rec decodeLoop (i: int) (o: int) (acc: int) (bits: int) : int =
+                if i >= len then o
+                else
+                    let v = b64Value (peek src (off + i) &&& 255)
+                    if v < 0 then -1
+                    else
+                        let nextAcc = ((acc <<< 6) ||| v) &&& 16777215
+                        let nextBits = bits + 6
+                        if nextBits >= 8 then
+                            let remBits = nextBits - 8
+                            poke dst (dstOff + o) ((nextAcc >>> remBits) &&& 255)
+                            decodeLoop (i + 1) (o + 1) nextAcc remBits
+                        else
+                            decodeLoop (i + 1) o nextAcc nextBits
+            decodeLoop 0 0 0 0
+
+/// Compares 32 bytes without an early exit.
+let equal32 (a: int array) (aOff: int) (b: int array) (bOff: int) : bool =
+    let rec step (i: int) (diff: int) : int =
+        if i >= 32 then diff
+        else
+            let d = xor (peek a (aOff + i) &&& 255) (peek b (bOff + i) &&& 255)
+            step (i + 1) (diff ||| d)
+    step 0 0 = 0
+
+/// tok[start..dot2) is the signing input; tok[dot2+1..endIdx) is the base64url signature.
+let verifyHs256 (st: int array) (pads: int array) (work: int array) (tok: int array) (start: int) (dot2: int) (endIdx: int) : bool =
+    let sigLen = b64urlDecode tok (dot2 + 1) (endIdx - dot2 - 1) pads P_SIG 64
+    if sigLen <> 32 then false
+    elif not (hmacSha256 st pads work tok start (dot2 - start)) then false
+    else equal32 pads P_MAC pads P_SIG
