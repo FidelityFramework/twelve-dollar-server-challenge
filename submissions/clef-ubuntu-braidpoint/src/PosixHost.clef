@@ -1,19 +1,13 @@
-// Zone B (Thin Host Seam): Linux x86_64 POSIX, raw syscall, atomic, and memory externs.
-// Zero .NET, zero C glue code, zero epoll/malloc hot-path cruft.
+// Zone B (Thin Host Seam): Pure-Clef Linux x86_64 POSIX, pthread, and liburing-ffi externs.
+// ZERO clef_rt externs, ZERO raw pointers, ZERO awk LLVM-IR injection, ZERO C glue code.
 module ChallengeServer.PosixHost
 
-// ---- Linux x86_64 syscall numbers ----
+// ---- Opaque handle phantom markers (`spec/ffi-boundary.md §2.1`) ----
 
-let literal SYS_READ = 0
-let literal SYS_WRITE = 1
-let literal SYS_MMAP = 9
-let literal SYS_MUNMAP = 11
-let literal SYS_SETPRIORITY = 141
-let literal SYS_FADVISE64 = 221
-let literal SYS_EVENTFD2 = 290
-let literal SYS_IO_URING_SETUP = 425
-let literal SYS_IO_URING_ENTER = 426
-let literal SYS_IO_URING_REGISTER = 427
+type IoUringHandle = { _ioUring: int }
+type IoUringSqe = { _ioUringSqe: int }
+type IoUringCqe = { _ioUringCqe: int }
+type IoUringBufRing = { _ioUringBufRing: int }
 
 // ---- Linux x86_64 ABI constants ----
 
@@ -29,13 +23,6 @@ let literal TCP_NODELAY = 1
 
 let literal MSG_DONTWAIT = 64
 let literal MSG_NOSIGNAL = 16384
-
-let literal PROT_READ = 1
-let literal PROT_WRITE = 2
-let literal MAP_SHARED = 1
-let literal MAP_PRIVATE = 2
-let literal MAP_ANONYMOUS = 32
-let literal MAP_POPULATE = 32768
 
 let literal O_RDONLY = 0
 let literal O_CLOEXEC = 524288
@@ -55,81 +42,10 @@ let literal ENOBUFS = 105
 let literal CLOCK_REALTIME = 0
 let literal CLOCK_MONOTONIC = 1
 
-// ---- Pure LLVM IR zero-overhead pointer, atomic, memcpy & syscall stubs ----
+// ---- Standard libc & pthread externs (Pure NTU, opaque CHandle<'T> / FnPtr<'F>) ----
 
-[<FidelityExtern("clef_rt", "__clef_buf_addr", Ret = Sint64)>]
-val bufAddr ([<Abi(Uint8)>] b: inref<int array>) : int
-
-[<FidelityExtern("clef_rt", "__clef_str_addr", Ret = Sint64)>]
-val strAddr ([<NullTerminated>] s: string) : int
-
-[<FidelityExtern("clef_rt", "__clef_i64_addr", Ret = Sint64)>]
-val i64Addr ([<Abi(Uint64)>] a: inref<int array>) : int
-
-[<FidelityExtern("clef_rt", "__clef_load_u8", Ret = Sint64)>]
-val loadU8 ([<Abi(Uint64)>] addr: int) : int
-
-[<FidelityExtern("clef_rt", "__clef_load_u16", Ret = Sint64)>]
-val loadU16 ([<Abi(Uint64)>] addr: int) : int
-
-[<FidelityExtern("clef_rt", "__clef_load_u32", Ret = Sint64)>]
-val loadU32 ([<Abi(Uint64)>] addr: int) : int
-
-[<FidelityExtern("clef_rt", "__clef_load_i32", Ret = Sint64)>]
-val loadI32 ([<Abi(Uint64)>] addr: int) : int
-
-[<FidelityExtern("clef_rt", "__clef_load_i64", Ret = Sint64)>]
-val loadI64 ([<Abi(Uint64)>] addr: int) : int
-
-[<FidelityExtern("clef_rt", "__clef_store_u8", Ret = Void)>]
-val storeU8 ([<Abi(Uint64)>] addr: int) ([<Abi(Uint64)>] v: int) : unit
-
-[<FidelityExtern("clef_rt", "__clef_store_u16", Ret = Void)>]
-val storeU16 ([<Abi(Uint64)>] addr: int) ([<Abi(Uint64)>] v: int) : unit
-
-[<FidelityExtern("clef_rt", "__clef_store_u32", Ret = Void)>]
-val storeU32 ([<Abi(Uint64)>] addr: int) ([<Abi(Uint64)>] v: int) : unit
-
-[<FidelityExtern("clef_rt", "__clef_store_i64", Ret = Void)>]
-val storeI64 ([<Abi(Uint64)>] addr: int) ([<Abi(Uint64)>] v: int) : unit
-
-[<FidelityExtern("clef_rt", "__clef_load_acq_u32", Ret = Sint64)>]
-val loadAcqU32 ([<Abi(Uint64)>] addr: int) : int
-
-[<FidelityExtern("clef_rt", "__clef_store_rel_u32", Ret = Void)>]
-val storeRelU32 ([<Abi(Uint64)>] addr: int) ([<Abi(Uint64)>] v: int) : unit
-
-[<FidelityExtern("clef_rt", "__clef_store_rel_u16", Ret = Void)>]
-val storeRelU16 ([<Abi(Uint64)>] addr: int) ([<Abi(Uint64)>] v: int) : unit
-
-[<FidelityExtern("clef_rt", "__clef_load_acq_i64", Ret = Sint64)>]
-val loadAcqI64 ([<Abi(Uint64)>] addr: int) : int
-
-[<FidelityExtern("clef_rt", "__clef_store_rel_i64", Ret = Void)>]
-val storeRelI64 ([<Abi(Uint64)>] addr: int) ([<Abi(Uint64)>] v: int) : unit
-
-[<FidelityExtern("clef_rt", "__clef_memcpy_raw", Ret = Void)>]
-val memcpyRaw ([<Abi(Uint64)>] dst: int) ([<Abi(Uint64)>] src: int) ([<Abi(Uint64)>] n: int) : unit
-
-[<FidelityExtern("clef_rt", "__clef_memset_raw", Ret = Void)>]
-val memsetRaw ([<Abi(Uint64)>] dst: int) ([<Abi(Uint64)>] v: int) ([<Abi(Uint64)>] n: int) : unit
-
-[<FidelityExtern("clef_rt", "__clef_syscall6", Ret = Sint64)>]
-val syscall6 ([<Abi(Uint64)>] nr: int) ([<Abi(Uint64)>] a1: int) ([<Abi(Uint64)>] a2: int) ([<Abi(Uint64)>] a3: int) ([<Abi(Uint64)>] a4: int) ([<Abi(Uint64)>] a5: int) ([<Abi(Uint64)>] a6: int) : int
-
-[<FidelityExtern("clef_rt", "__clef_spawn_checkpointer", Ret = Sint32)>]
-val spawnCheckpointerThread ([<Abi(Uint64)>] ctxAddr: int) : int
-
-// ---- Minimal libc startup & socket-setup externs ----
-
-[<FidelityExtern("c", "memcpy", Ret = Sint64)>]
-val c_memcpy_from_ptr ([<Abi(Uint8)>] dst: outref<int array>) ([<Abi(Uint64)>] srcPtr: int) ([<Abi(Uint64)>] n: int) : int
-
-[<FidelityExtern("c", "strlen", Ret = Sint64)>]
-val c_strlen_ptr ([<Abi(Uint64)>] sPtr: int) : int
-
-[<FidelityExtern("c", "getenv", Ret = Sint64)>]
-val c_getenv ([<NullTerminated>] name: string) : int
+[<FidelityExtern("c", "getenv", Ret = NullTerminated)>]
+val c_getenv ([<NullTerminated>] name: string) : Option<string>
 
 [<FidelityExtern("c", "clock_gettime", Ret = Sint32)>]
 val c_clock_gettime ([<Abi(Sint32)>] clockId: int) ([<Abi(Uint64)>] ts: outref<int array>) : int
@@ -144,7 +60,25 @@ val c_getrlimit ([<Abi(Sint32)>] resource: int) ([<Abi(Uint64)>] rlim: outref<in
 val c_setrlimit ([<Abi(Sint32)>] resource: int) ([<Abi(Uint64)>] rlim: inref<int array>) : int
 
 [<FidelityExtern("c", "open", Ret = Sint32)>]
-val c_open_ptr ([<Abi(Uint64)>] pathPtr: int) ([<Abi(Sint32)>] flags: int) ([<Abi(Sint32)>] mode: int) : int
+val c_open ([<NullTerminated>] path: string) ([<Abi(Sint32)>] flags: int) ([<Abi(Sint32)>] mode: int) : int
+
+[<FidelityExtern("c", "read", Ret = Sint64)>]
+val c_read_i64 ([<Abi(Sint32)>] fd: int) ([<Abi(Uint64)>] buf: outref<int array>) ([<Abi(Uint64)>] len: int) : int
+
+[<FidelityExtern("c", "write", Ret = Sint64)>]
+val c_write_i64 ([<Abi(Sint32)>] fd: int) ([<Abi(Uint64)>] buf: inref<int array>) ([<Abi(Uint64)>] len: int) : int
+
+[<FidelityExtern("c", "close", Ret = Sint32)>]
+val c_close ([<Abi(Sint32)>] fd: int) : int
+
+[<FidelityExtern("c", "eventfd", Ret = Sint32)>]
+val c_eventfd ([<Abi(Uint32)>] initVal: int) ([<Abi(Sint32)>] flags: int) : int
+
+[<FidelityExtern("c", "posix_fadvise", Ret = Sint32)>]
+val c_posix_fadvise ([<Abi(Sint32)>] fd: int) ([<Abi(Sint64)>] offset: int) ([<Abi(Sint64)>] len: int) ([<Abi(Sint32)>] advice: int) : int
+
+[<FidelityExtern("c", "setpriority", Ret = Sint32)>]
+val c_setpriority ([<Abi(Sint32)>] which: int) ([<Abi(Uint32)>] who: int) ([<Abi(Sint32)>] prio: int) : int
 
 [<FidelityExtern("c", "socket", Ret = Sint32)>]
 val c_socket ([<Abi(Sint32)>] domain: int) ([<Abi(Sint32)>] sockType: int) ([<Abi(Sint32)>] protocol: int) : int
@@ -158,31 +92,91 @@ val c_bind ([<Abi(Sint32)>] fd: int) ([<Abi(Uint8)>] addr: inref<int array>) ([<
 [<FidelityExtern("c", "listen", Ret = Sint32)>]
 val c_listen ([<Abi(Sint32)>] fd: int) ([<Abi(Sint32)>] backlog: int) : int
 
-[<FidelityExtern("c", "close", Ret = Sint32)>]
-val c_close ([<Abi(Sint32)>] fd: int) : int
+[<FidelityExtern("c", "calloc")>]
+val c_calloc_ring ([<Abi(Uint64)>] nmemb: int) ([<Abi(Uint64)>] size: int) : Option<CHandle<IoUringHandle>>
 
-// ---- Direct Linux syscall wrappers ----
+[<FidelityExtern("c", "memcpy")>]
+val c_copy_cqe ([<Abi(Uint64)>] dst: outref<int array>) (src: CHandle<IoUringCqe>) ([<Abi(Uint64)>] n: int) : Option<CHandle<unit>>
 
-let sysMmap (addr: int) (len: int) (prot: int) (flags: int) (fd: int) (off: int) : int =
-    syscall6 SYS_MMAP addr len prot flags fd off
+[<FidelityExtern("pthread", "pthread_create", Ret = Sint32)>]
+val c_pthread_create (thread: outref<int>) (attr: Option<CHandle<unit>>) (startRoutine: FnPtr<Option<CHandle<unit>> -> Option<CHandle<unit>>>) (arg: Option<CHandle<unit>>) : int
 
-let sysMunmap (addr: int) (len: int) : int =
-    syscall6 SYS_MUNMAP addr len 0 0 0 0
+[<FidelityExtern("pthread", "pthread_join", Ret = Sint32)>]
+val c_pthread_join (thread: int) (retval: outref<Option<CHandle<unit>>>) : int
 
-let sysEventfd2 (initVal: int) (flags: int) : int =
-    syscall6 SYS_EVENTFD2 initVal flags 0 0 0 0
+// ---- Standard liburing-ffi externs (-luring-ffi, zero raw kernel ring pointer math) ----
 
-let sysFadviseDontneed (fd: int) : int =
-    syscall6 SYS_FADVISE64 fd 0 0 POSIX_FADV_DONTNEED 0 0
+[<FidelityExtern("uring-ffi", "io_uring_queue_init_params", Ret = Sint32)>]
+val io_uring_queue_init_params ([<Abi(Uint32)>] entries: int) (ring: CHandle<IoUringHandle>) ([<Abi(Uint8)>] params: View<int>) : int
 
-let sysSetPriorityNice (niceVal: int) : int =
-    syscall6 SYS_SETPRIORITY PRIO_PROCESS 0 niceVal 0 0 0
+[<FidelityExtern("uring-ffi", "io_uring_queue_exit", Ret = Void)>]
+val io_uring_queue_exit (ring: CHandle<IoUringHandle>) : unit
 
-let sysReadRaw (fd: int) (bufPtr: int) (len: int) : int =
-    syscall6 SYS_READ fd bufPtr len 0 0 0
+[<FidelityExtern("uring-ffi", "io_uring_register_files_sparse", Ret = Sint32)>]
+val io_uring_register_files_sparse (ring: CHandle<IoUringHandle>) ([<Abi(Uint32)>] nr: int) : int
 
-let sysWriteRaw (fd: int) (bufPtr: int) (len: int) : int =
-    syscall6 SYS_WRITE fd bufPtr len 0 0 0
+[<FidelityExtern("uring-ffi", "io_uring_setup_buf_ring")>]
+val io_uring_setup_buf_ring (ring: CHandle<IoUringHandle>) ([<Abi(Uint32)>] nentries: int) ([<Abi(Sint32)>] bgid: int) ([<Abi(Uint32)>] flags: int) ([<Abi(Sint32)>] err: outref<int>) : Option<CHandle<IoUringBufRing>>
+
+[<FidelityExtern("uring-ffi", "io_uring_buf_ring_add", Ret = Void)>]
+val io_uring_buf_ring_add (br: CHandle<IoUringBufRing>) ([<Abi(Uint8)>] addr: View<int>) ([<Abi(Uint32)>] len: int) ([<Abi(Uint16)>] bid: int) ([<Abi(Sint32)>] mask: int) ([<Abi(Sint32)>] bufOffset: int) : unit
+
+[<FidelityExtern("uring-ffi", "io_uring_buf_ring_advance", Ret = Void)>]
+val io_uring_buf_ring_advance (br: CHandle<IoUringBufRing>) ([<Abi(Sint32)>] count: int) : unit
+
+[<FidelityExtern("uring-ffi", "io_uring_get_sqe")>]
+val io_uring_get_sqe (ring: CHandle<IoUringHandle>) : Option<CHandle<IoUringSqe>>
+
+[<FidelityExtern("uring-ffi", "io_uring_sqe_set_data64", Ret = Void)>]
+val io_uring_sqe_set_data64 (sqe: CHandle<IoUringSqe>) ([<Abi(Uint64)>] data: int) : unit
+
+[<FidelityExtern("uring-ffi", "io_uring_sqe_set_flags", Ret = Void)>]
+val io_uring_sqe_set_flags (sqe: CHandle<IoUringSqe>) ([<Abi(Uint32)>] flags: int) : unit
+
+[<FidelityExtern("uring-ffi", "io_uring_prep_multishot_accept_direct", Ret = Void)>]
+val io_uring_prep_multishot_accept_direct (sqe: CHandle<IoUringSqe>) ([<Abi(Sint32)>] fd: int) (addr: Option<CHandle<unit>>) (addrlen: Option<CHandle<unit>>) ([<Abi(Sint32)>] flags: int) : unit
+
+[<FidelityExtern("uring-ffi", "io_uring_prep_recv_multishot", Ret = Void)>]
+val io_uring_prep_recv_multishot (sqe: CHandle<IoUringSqe>) ([<Abi(Sint32)>] sockfd: int) (buf: Option<CHandle<unit>>) ([<Abi(Uint64)>] len: int) ([<Abi(Sint32)>] flags: int) : unit
+
+[<FidelityExtern("uring-ffi", "io_uring_prep_recv", Ret = Void)>]
+val io_uring_prep_recv (sqe: CHandle<IoUringSqe>) ([<Abi(Sint32)>] sockfd: int) (buf: Option<CHandle<unit>>) ([<Abi(Uint64)>] len: int) ([<Abi(Sint32)>] flags: int) : unit
+
+[<FidelityExtern("uring-ffi", "io_uring_prep_send", Ret = Void)>]
+val io_uring_prep_send (sqe: CHandle<IoUringSqe>) ([<Abi(Sint32)>] sockfd: int) ([<Abi(Uint8)>] buf: ReadOnlyView<int>) ([<Abi(Uint64)>] len: int) ([<Abi(Sint32)>] flags: int) : unit
+
+[<FidelityExtern("uring-ffi", "io_uring_prep_shutdown", Ret = Void)>]
+val io_uring_prep_shutdown (sqe: CHandle<IoUringSqe>) ([<Abi(Sint32)>] fd: int) ([<Abi(Sint32)>] how: int) : unit
+
+[<FidelityExtern("uring-ffi", "io_uring_prep_close_direct", Ret = Void)>]
+val io_uring_prep_close_direct (sqe: CHandle<IoUringSqe>) ([<Abi(Uint32)>] fileIndex: int) : unit
+
+[<FidelityExtern("uring-ffi", "io_uring_prep_cancel64", Ret = Void)>]
+val io_uring_prep_cancel64 (sqe: CHandle<IoUringSqe>) ([<Abi(Uint64)>] userData: int) ([<Abi(Sint32)>] flags: int) : unit
+
+[<FidelityExtern("uring-ffi", "io_uring_submit", Ret = Sint32)>]
+val io_uring_submit (ring: CHandle<IoUringHandle>) : int
+
+[<FidelityExtern("uring-ffi", "io_uring_submit_and_get_events", Ret = Sint32)>]
+val io_uring_submit_and_get_events (ring: CHandle<IoUringHandle>) : int
+
+[<FidelityExtern("uring-ffi", "io_uring_submit_and_wait", Ret = Sint32)>]
+val io_uring_submit_and_wait (ring: CHandle<IoUringHandle>) ([<Abi(Uint32)>] waitNr: int) : int
+
+[<FidelityExtern("uring-ffi", "io_uring_submit_and_wait_timeout", Ret = Sint32)>]
+val io_uring_submit_and_wait_timeout (ring: CHandle<IoUringHandle>) (cqePtr: outref<Option<CHandle<IoUringCqe>>>) ([<Abi(Uint32)>] waitNr: int) ([<Abi(Uint64)>] ts: inref<int array>) (sigmask: Option<CHandle<unit>>) : int
+
+[<FidelityExtern("uring-ffi", "io_uring_peek_batch_cqe", Ret = Uint32)>]
+val io_uring_peek_batch_cqe (ring: CHandle<IoUringHandle>) ([<Abi(Uint64)>] cqes: outref<Option<CHandle<IoUringCqe>> array>) ([<Abi(Uint32)>] count: int) : int
+
+[<FidelityExtern("uring-ffi", "io_uring_cq_advance", Ret = Void)>]
+val io_uring_cq_advance (ring: CHandle<IoUringHandle>) ([<Abi(Uint32)>] nr: int) : unit
+
+[<FidelityExtern("uring-ffi", "io_uring_cq_ready", Ret = Uint32)>]
+val io_uring_cq_ready (ring: CHandle<IoUringHandle>) : int
+
+[<FidelityExtern("uring-ffi", "io_uring_sq_ready", Ret = Uint32)>]
+val io_uring_sq_ready (ring: CHandle<IoUringHandle>) : int
 
 // ---- Host helpers ----
 
@@ -221,13 +215,18 @@ let monotonicSecondsInto (ts: int array) : int =
         ts.[0]
 
 let copyEnvBytes (name: string) (dst: int array) : int =
-    let p = c_getenv name
-    if p = 0 then -1
-    else
-        let n = c_strlen_ptr p
+    match c_getenv name with
+    | None -> -1
+    | Some s ->
+        let n = s.Length
         if n <= 0 || n > dst.Length then -1
         else
-            let _ = c_memcpy_from_ptr dst p n
+            let mutable i = 0
+            while i < n do
+                invariant (0 <= i && i <= n)
+                decreases (n - i)
+                dst.[i] <- (int s.[i]) &&& 255
+                i <- i + 1
             n
 
 let envInt (name: string) (defaultVal: int) : int =

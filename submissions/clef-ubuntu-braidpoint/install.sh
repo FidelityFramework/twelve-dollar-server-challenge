@@ -14,6 +14,7 @@ apt-get install -y --no-install-recommends \
     ca-certificates \
     clang \
     curl \
+    liburing-dev \
     lld \
     llvm \
     mlir-tools \

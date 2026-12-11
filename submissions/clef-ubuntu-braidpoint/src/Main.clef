@@ -6,6 +6,7 @@
 //   - Isolated per-item error handling in Phase-2 group commit
 module ChallengeServer.Main
 
+open Fidelity.SQLite.Types
 open ChallengeServer.Domain
 open ChallengeServer.UtcClock
 open ChallengeServer.Crypto
@@ -24,9 +25,8 @@ let literal ENOBUFS_Q_CAP = 16384
 
 type ReactorState = {
     StartMono: int
-    Db: int
+    Db: CHandle<Sqlite3Db>
     Stmts: PreparedStmts
-    Lits: JsonLiterals
     Bt: BTreeState
     Ckpt: CheckpointerState
     Clock: UtcClockState
@@ -182,7 +182,7 @@ let markClosing (st: ReactorState) (r: int) (slot: int) : unit =
         if not m.InFlight && st.ConnPipe.[ci].Head = 0 && not (metaHasFlag m ConnFlags.WritePending) then
             closeSlot st r slot
 
-let sendOrQueue (st: ReactorState) (r: int) (slot: int) (off: int) (len: int) (slabId: int) : bool =
+let sendOrQueue (st: ReactorState) (r: int) (slot: int) (txArena: int array) (off: int) (len: int) (slabId: int) : bool =
     let ci = connIdx r slot
     let m = st.ConnMeta.[ci]
     if metaHasFlag m ConnFlags.Dead || len <= 0 || slabId < 0 then
@@ -190,7 +190,7 @@ let sendOrQueue (st: ReactorState) (r: int) (slot: int) (off: int) (len: int) (s
         false
     elif not m.InFlight then
         setConnSendActive st ci off len slabId
-        prepSendFixed st.Rings r slot m.Gen slabId (st.Arena.BaseAddr + off) len
+        prepSendFixed st.Rings r slot m.Gen slabId txArena off len
         true
     else
         let node = allocPipeNode st off len slabId
@@ -250,9 +250,9 @@ let produceFramedResponse (st: ReactorState) (r: int) (slot: int) (buf: int arra
         if bodyStart < 0 then emptyRespSpan ()
         else
             let cap = (st.Arena.ActiveSlab + 1) * TX_SLAB_SIZE
-            let rr = btreeQueryPostIntoTx st.Bt st.Frame.PostId txArena st.Arena.BaseAddr cap bodyStart st.Lits
+            let rr = btreeQueryPostIntoTx st.Bt st.Frame.PostId txArena cap bodyStart
             match toDbReadStatus rr.Status with
-            | DbReadStatus.Found -> stampHttpHeaderFast txArena st.Arena.BaseAddr bodyStart 200 keep rr.EndPos st.Lits
+            | DbReadStatus.Found -> stampHttpHeaderFast txArena bodyStart 200 keep rr.EndPos
             | DbReadStatus.NotFound -> emitErrorResponse txArena bodyStart cap 404 keep "post not found"
             | _ -> emitErrorResponse txArena bodyStart cap 500 keep "internal server error"
     | RouteKind.BadPostId ->
@@ -266,9 +266,9 @@ let produceFramedResponse (st: ReactorState) (r: int) (slot: int) (buf: int arra
         if bodyStart < 0 then emptyRespSpan ()
         else
             let cap = (st.Arena.ActiveSlab + 1) * TX_SLAB_SIZE
-            let rr = btreeQueryFeedIntoTx st.Bt st.FeedIds st.FeedLikes txArena st.Arena.BaseAddr cap bodyStart st.Lits
+            let rr = btreeQueryFeedIntoTx st.Bt st.FeedIds st.FeedLikes txArena cap bodyStart
             match toDbReadStatus rr.Status with
-            | DbReadStatus.Found -> stampHttpHeaderFast txArena st.Arena.BaseAddr bodyStart 200 keep rr.EndPos st.Lits
+            | DbReadStatus.Found -> stampHttpHeaderFast txArena bodyStart 200 keep rr.EndPos
             | _ -> emitErrorResponse txArena bodyStart cap 500 keep "internal server error"
     | RouteKind.GetHealth ->
         let bodyStart = txArenaBeginResponse st.Arena HDR_RESERVE
@@ -380,7 +380,7 @@ let drainRequestsSlice (st: ReactorState) (r: int) (slot: int) (buf: int array) 
         | FrameStatus.IncompleteExpect100 ->
             if batchActive then
                 let sid = txArenaCommitBatch st.Arena batchSlab batchEnd
-                if not (sendOrQueue st r slot batchOff (batchEnd - batchOff) sid) then fatal <- true
+                if not (sendOrQueue st r slot txArena batchOff (batchEnd - batchOff) sid) then fatal <- true
                 batchActive <- false
             if not fatal && not (metaHasFlag st.ConnMeta.[ci] ConnFlags.ExpectSent) then
                 let bodyStart = txArenaBeginResponse st.Arena 0
@@ -392,12 +392,12 @@ let drainRequestsSlice (st: ReactorState) (r: int) (slot: int) (buf: int array) 
                     else
                         addConnFlag st ci ConnFlags.ExpectSent
                         let slabId = txArenaCommitResponse st.Arena p0
-                        if not (sendOrQueue st r slot bodyStart (p0 - bodyStart) slabId) then fatal <- true
+                        if not (sendOrQueue st r slot txArena bodyStart (p0 - bodyStart) slabId) then fatal <- true
             running <- false
         | FrameStatus.Malformed ->
             if batchActive then
                 let sid = txArenaCommitBatch st.Arena batchSlab batchEnd
-                if not (sendOrQueue st r slot batchOff (batchEnd - batchOff) sid) then fatal <- true
+                if not (sendOrQueue st r slot txArena batchOff (batchEnd - batchOff) sid) then fatal <- true
                 batchActive <- false
             if not fatal then
                 let bodyStart = txArenaBeginResponse st.Arena HDR_RESERVE
@@ -406,7 +406,7 @@ let drainRequestsSlice (st: ReactorState) (r: int) (slot: int) (buf: int array) 
                     let resp = emitErrorResponse txArena bodyStart cap 400 KeepAliveMode.Close "bad request"
                     if resp.Ok && resp.Len > 0 then
                         let sid = txArenaCommitResponse st.Arena (resp.Off + resp.Len)
-                        let _ = sendOrQueue st r slot resp.Off resp.Len sid
+                        let _ = sendOrQueue st r slot txArena resp.Off resp.Len sid
                         ()
                 markClosing st r slot
             cur <- endIdx
@@ -422,13 +422,13 @@ let drainRequestsSlice (st: ReactorState) (r: int) (slot: int) (buf: int array) 
                     batchEnd <- resp.Off + resp.Len
                     txArenaSetCursorEnd st.Arena curSlab batchEnd
                 elif curSlab = batchSlab then
-                    if resp.Off > batchEnd then
-                        memcpyRaw (st.Arena.BaseAddr + batchEnd) (st.Arena.BaseAddr + resp.Off) resp.Len
+                    if resp.Off > batchEnd && resp.Off + resp.Len <= txArena.Length then
+                        Array.blit txArena resp.Off txArena batchEnd resp.Len
                     batchEnd <- batchEnd + resp.Len
                     txArenaSetCursorEnd st.Arena curSlab batchEnd
                 else
                     let sid = txArenaCommitBatch st.Arena batchSlab batchEnd
-                    if not (sendOrQueue st r slot batchOff (batchEnd - batchOff) sid) then
+                    if not (sendOrQueue st r slot txArena batchOff (batchEnd - batchOff) sid) then
                         fatal <- true
                         running <- false
                     else
@@ -442,14 +442,14 @@ let drainRequestsSlice (st: ReactorState) (r: int) (slot: int) (buf: int array) 
                     if st.Frame.Keep = KeepAliveMode.Close then
                         if batchActive then
                             let sid = txArenaCommitBatch st.Arena batchSlab batchEnd
-                            if not (sendOrQueue st r slot batchOff (batchEnd - batchOff) sid) then fatal <- true
+                            if not (sendOrQueue st r slot txArena batchOff (batchEnd - batchOff) sid) then fatal <- true
                             batchActive <- false
                         if not fatal then markClosing st r slot
                         running <- false
             elif metaHasFlag st.ConnMeta.[ci] ConnFlags.WritePending then
                 if batchActive then
                     let sid = txArenaCommitBatch st.Arena batchSlab batchEnd
-                    if not (sendOrQueue st r slot batchOff (batchEnd - batchOff) sid) then fatal <- true
+                    if not (sendOrQueue st r slot txArena batchOff (batchEnd - batchOff) sid) then fatal <- true
                     batchActive <- false
                 cur <- cur + st.Frame.Consumed
                 clearConnFlag st ci ConnFlags.ExpectSent
@@ -459,7 +459,7 @@ let drainRequestsSlice (st: ReactorState) (r: int) (slot: int) (buf: int array) 
                 running <- false
     if batchActive && not fatal then
         let sid = txArenaCommitBatch st.Arena batchSlab batchEnd
-        if not (sendOrQueue st r slot batchOff (batchEnd - batchOff) sid) then fatal <- true
+        if not (sendOrQueue st r slot txArena batchOff (batchEnd - batchOff) sid) then fatal <- true
     if fatal then -1 else cur - startOff
 
 let handleRecvBytes (st: ReactorState) (r: int) (slot: int) (pbufOff: int) (got: int)
@@ -566,8 +566,8 @@ let executeWritePhase (st: ReactorState) (txArena: int array) (workPool: int arr
                                     let endPos =
                                         createPostDirectSlice st.Db st.Stmts st.WriteQ.UserId.[i]
                                             workPool bOff bLen nOff nLen SCR_ISO_OFF
-                                            txArena st.Arena.BaseAddr cap bodyStart st.Lits
-                                    if endPos >= bodyStart then stampHttpHeaderFast txArena st.Arena.BaseAddr bodyStart 201 keep endPos st.Lits
+                                            txArena cap bodyStart
+                                    if endPos >= bodyStart then stampHttpHeaderFast txArena bodyStart 201 keep endPos
                                     else emitErrorResponse txArena bodyStart cap 500 keep "internal server error"
                                 else
                                     let outcome = likePost st.Db st.Stmts st.Bt st.WriteQ.UserId.[i] st.WriteQ.PostId.[i]
@@ -596,7 +596,7 @@ let executeWritePhase (st: ReactorState) (txArena: int array) (workPool: int arr
                             let slot = ci &&& 65535
                             if st.ConnMeta.[ci].Gen = st.Held.Gen.[h] && not (metaHasFlag st.ConnMeta.[ci] ConnFlags.Dead) then
                                 clearConnFlag st ci ConnFlags.WritePending
-                                let ok = sendOrQueue st r slot st.Held.Off.[h] st.Held.Len.[h] st.Held.Slab.[h]
+                                let ok = sendOrQueue st r slot txArena st.Held.Off.[h] st.Held.Len.[h] st.Held.Slab.[h]
                                 if ok then
                                     if st.Held.Close.[h] <> 0 || metaHasFlag st.ConnMeta.[ci] ConnFlags.Closing then
                                         markClosing st r slot
@@ -667,24 +667,24 @@ let processOneCqe (st: ReactorState) (r: int) (rawUd: int) (res: int) (cqeFlags:
         let isLive = (m.Gen = cqeGen) && not (metaHasFlag m ConnFlags.Dead)
         let more = (cqeFlags &&& IORING_CQE_F_MORE) <> 0
         if not isLive then
-            if hasBuf then recyclePbuf st.Rings r bid
+            if hasBuf then recyclePbuf st.Rings r bid rxPool
         elif res = -ENOBUFS then
-            if hasBuf then recyclePbuf st.Rings r bid
+            if hasBuf then recyclePbuf st.Rings r bid rxPool
             clearConnFlag st ci ConnFlags.RecvArmed
             enqueueEnobufs st r slot
         elif res = -EAGAIN && op = UringOpKind.RecvOnce then
-            if hasBuf then recyclePbuf st.Rings r bid
+            if hasBuf then recyclePbuf st.Rings r bid rxPool
             if not (metaHasFlag m ConnFlags.Closing) then
                 addConnFlag st ci ConnFlags.RecvArmed
                 prepRecvMulti st.Rings r slot cqeGen
         elif res <= 0 then
-            if hasBuf then recyclePbuf st.Rings r bid
+            if hasBuf then recyclePbuf st.Rings r bid rxPool
             if res = 0 then markClosing st r slot
             else closeSlot st r slot
         else
             let pbufOff = (r * PBUF_COUNT + bid) * PBUF_SIZE
             handleRecvBytes st r slot pbufOff res rxPool txArena workPool jsonText
-            if hasBuf then recyclePbuf st.Rings r bid
+            if hasBuf then recyclePbuf st.Rings r bid rxPool
             let mAfter = st.ConnMeta.[ci]
             if mAfter.Gen = cqeGen && not (metaHasFlag mAfter (ConnFlags.Dead ||| ConnFlags.Closing)) then
                 if op = UringOpKind.RecvMulti && not more then
@@ -711,7 +711,7 @@ let processOneCqe (st: ReactorState) (r: int) (rawUd: int) (res: int) (cqeFlags:
                 let newOff = cs.Off + res
                 let newRem = cs.Rem - res
                 setConnSendActive st ci newOff newRem cqeSlab
-                prepSendFixed st.Rings r slot cqeGen cqeSlab (st.Arena.BaseAddr + newOff) newRem
+                prepSendFixed st.Rings r slot cqeGen cqeSlab txArena newOff newRem
             else
                 txArenaUnref st.Arena cqeSlab
                 let cp = st.ConnPipe.[ci]
@@ -726,7 +726,7 @@ let processOneCqe (st: ReactorState) (r: int) (rawUd: int) (res: int) (cqeFlags:
                     elif next <= 65535 then
                         st.ConnPipe.[ci] <- { Head = next; Tail = cp.Tail }
                     setConnSendActive st ci pOff pLen pSlab
-                    prepSendFixed st.Rings r slot cqeGen pSlab (st.Arena.BaseAddr + pOff) pLen
+                    prepSendFixed st.Rings r slot cqeGen pSlab txArena pOff pLen
                 else
                     clearConnSendActive st ci
                     let mEnd = st.ConnMeta.[ci]
@@ -736,7 +736,7 @@ let processOneCqe (st: ReactorState) (r: int) (rawUd: int) (res: int) (cqeFlags:
         if st.Rings.LiveConns.[r] > 0 then
             st.Rings.LiveConns.[r] <- st.Rings.LiveConns.[r] - 1
     | _ ->
-        if hasBuf then recyclePbuf st.Rings r bid
+        if hasBuf then recyclePbuf st.Rings r bid rxPool
 
 let drainEnobufsFifo (st: ReactorState) : unit =
     let mutable drained = 0
@@ -794,11 +794,11 @@ let main () : int =
         2
     else
         let stmts = createEmptyStmts ()
-        let db = openDatabase stmts
-        if db = 0 then
+        match openDatabase stmts with
+        | None ->
             Console.ewriteln "error: failed to open SQLITE_PATH database"
             3
-        else
+        | Some db ->
             let clock = createUtcClockState ()
             let bt = initBTreeState db clock
             if not (btreeReady bt) then
@@ -806,13 +806,16 @@ let main () : int =
                 Console.ewriteln "error: failed to initialize SQLite B-tree cursors"
                 3
             else
-                let pathPtr = c_getenv "SQLITE_PATH"
-                let ckpt = startCheckpointer pathPtr
+                let dbPath =
+                    match c_getenv "SQLITE_PATH" with
+                    | Some p -> p
+                    | None -> ""
+                let ckpt = startCheckpointer dbPath
                 if not ckpt.Active then
                     let _ = execPragma db "PRAGMA wal_autocheckpoint=1000"
                     ()
 
-                // 4 packed octet pools (~10.5 MiB total vs 42+ MiB previously, zero hot-path malloc!)
+                // 4 packed octet pools (zero hot-path malloc!)
                 let rxPool : int array = Array.zeroCreate RX_POOL_CAP
                 let txArena : int array = Array.zeroCreate TX_ARENA_CAP
                 let workPool : int array = Array.zeroCreate WORK_POOL_CAP
@@ -835,8 +838,8 @@ let main () : int =
                         Console.ewriteln "error: failed to bind/listen on HOST:PORT"
                         5
                     else
-                        let rings = createRingPool filesPerRing (bufAddr rxPool) listeners
-                        if not (initRing rings 0) then
+                        let rings = createRingPool filesPerRing listeners
+                        if not (initRing rings 0 rxPool) then
                             stopCheckpointer ckpt
                             closeDatabase db stmts
                             Console.ewriteln "error: failed to initialize io_uring ring 0"
@@ -852,7 +855,6 @@ let main () : int =
                                 StartMono = startMono
                                 Db = db
                                 Stmts = stmts
-                                Lits = createJsonLiterals ()
                                 Bt = bt
                                 Ckpt = ckpt
                                 Clock = clock
@@ -861,7 +863,7 @@ let main () : int =
                                 Frame = createRequestFrame ()
                                 Claims = createAuthClaims ()
                                 Rings = rings
-                                Arena = createTxArenaState (bufAddr txArena)
+                                Arena = createTxArenaState ()
                                 TsBuf = tsBuf
                                 FeedIds = Array.zeroCreate 20
                                 FeedLikes = Array.zeroCreate 20
@@ -887,7 +889,7 @@ let main () : int =
                             }
                             initReasmPool st
                             initPipePool st
-                            refillAccepts st.Rings
+                            refillAccepts st.Rings rxPool
 
                             let mutable running = true
                             while running do
@@ -896,23 +898,29 @@ let main () : int =
                                 let activeN = st.Rings.ActiveRings
                                 let mutable r = 0
                                 while r < activeN && totalDrained < MAX_CQES_PER_PASS do
-                                    let cqHeadPtr = st.Rings.CqHeadPtr.[r]
-                                    let cqMask = st.Rings.CqMask.[r]
-                                    let cqesPtr = st.Rings.CqesPtr.[r]
-                                    let mutable head = loadU32 cqHeadPtr
-                                    let tail = loadAcqU32 st.Rings.CqTailPtr.[r]
-                                    let mutable ringDrained = 0
-                                    while head <> tail && totalDrained < MAX_CQES_PER_PASS do
-                                        let cqePtr = cqesPtr + (head &&& cqMask) * 16
-                                        let ud = loadI64 cqePtr
-                                        let res = loadI32 (cqePtr + 8)
-                                        let cqeFlags = loadU32 (cqePtr + 12)
-                                        head <- (head + 1) &&& 4294967295
-                                        ringDrained <- ringDrained + 1
-                                        totalDrained <- totalDrained + 1
-                                        processOneCqe st r ud res cqeFlags rxPool txArena workPool jsonText
-                                    if ringDrained > 0 then
-                                        storeRelU32 cqHeadPtr head
+                                    let mutable ringMore = true
+                                    while ringMore && totalDrained < MAX_CQES_PER_PASS do
+                                        let batchCnt = peekRingCqeBatch st.Rings r (MAX_CQES_PER_PASS - totalDrained)
+                                        if batchCnt <= 0 then
+                                            ringMore <- false
+                                        else
+                                            let mutable bi = 0
+                                            while bi < batchCnt do
+                                                match st.Rings.CqeBatch.[bi] with
+                                                | Some cqe ->
+                                                    loadCqeWords st.Rings cqe
+                                                    let ud = st.Rings.CqeWords.[0]
+                                                    let w1 = st.Rings.CqeWords.[1]
+                                                    let r32 = w1 &&& 4294967295
+                                                    let res = if r32 >= 2147483648 then r32 - 4294967296 else r32
+                                                    let cqeFlags = Bits.shrUnsigned w1 32
+                                                    processOneCqe st r ud res cqeFlags rxPool txArena workPool jsonText
+                                                | None -> ()
+                                                bi <- bi + 1
+                                            advanceRingCq st.Rings r batchCnt
+                                            totalDrained <- totalDrained + batchCnt
+                                            if batchCnt < CQE_BATCH_CAP then
+                                                ringMore <- false
                                     r <- r + 1
 
                                 btreeCloseReadBatch st.Bt
@@ -921,7 +929,7 @@ let main () : int =
                                     executeWritePhase st txArena workPool jsonText
 
                                 drainEnobufsFifo st
-                                refillAccepts st.Rings
+                                refillAccepts st.Rings rxPool
                                 drainCheckpointerDone st.Ckpt
                                 let canBlock = (totalDrained < MAX_CQES_PER_PASS) && (st.EnobufsHead = st.EnobufsTail)
                                 submitAndWait st.Rings canBlock

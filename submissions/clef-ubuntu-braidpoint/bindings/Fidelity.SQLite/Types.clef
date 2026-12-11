@@ -1,6 +1,14 @@
 // Generated from Farscape SQLite3 LP64 ABI specification (sqlite3.h 3.54.x)
-// Pure-NTU Clef surface: zero .NET, zero quotations, static archive linking.
+// Pure-NTU Clef surface: opaque CHandle<'T> phantom markers, zero raw pointers, static archive linking.
 module Fidelity.SQLite.Types
+
+// Opaque C handle phantom marker types (`spec/ffi-boundary.md §2.1`)
+type Sqlite3Db = { _sqlite3Db: int }
+type Sqlite3Stmt = { _sqlite3Stmt: int }
+type Sqlite3Btree = { _sqlite3Btree: int }
+type Sqlite3BtCursor = { _sqlite3BtCursor: int }
+type Sqlite3KeyInfo = { _sqlite3KeyInfo: int }
+type Sqlite3UnpackedRecord = { _sqlite3UnpackedRecord: int }
 
 // Result codes
 let literal SQLITE_OK = 0

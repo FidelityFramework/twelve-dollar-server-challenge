@@ -1,131 +1,130 @@
-// Generated from Farscape SQLite3 Connection + B-tree overlay (LP64 static libsqlite3.a)
-// Unmodified SQLite 3.54.1 compiled with -DSQLITE_PRIVATE= for Ruling-8-compliant opaque B-tree reads.
+// Farscape SQLite3 Connection + B-tree binding (LP64 static libsqlite3.a)
+// Pure-NTU Clef FFI: opaque CHandle<'T>, Option<CHandle<'T>>, RetBytesLenParam ReadOnlyView<int>, zero raw pointers.
 module Fidelity.SQLite.Connection
+
+open Fidelity.SQLite.Types
 
 [<FidelityExtern("sqlite3", "sqlite3_initialize", Ret = Sint32)>]
 val sqlite3_initialize () : int
 
 [<FidelityExtern("sqlite3", "sqlite3_open_v2", Ret = Sint32)>]
-val sqlite3_open_v2 ([<NullTerminated>] filename: string) ([<Abi(Uint64)>] ppDb: outref<int array>) ([<Abi(Sint32)>] flags: int) ([<Abi(Uint64)>] zVfs: int) : int
-
-[<FidelityExtern("sqlite3", "sqlite3_open_v2", Ret = Sint32)>]
-val sqlite3_open_v2_ptr ([<Abi(Uint64)>] filenamePtr: int) ([<Abi(Uint64)>] ppDb: outref<int array>) ([<Abi(Sint32)>] flags: int) ([<Abi(Uint64)>] zVfs: int) : int
+val sqlite3_open_v2 ([<NullTerminated>] filename: string) (ppDb: outref<Option<CHandle<Sqlite3Db>>>) ([<Abi(Sint32)>] flags: int) ([<NullTerminated>] zVfs: string) : int
 
 [<FidelityExtern("sqlite3", "sqlite3_close_v2", Ret = Sint32)>]
-val sqlite3_close_v2 ([<Abi(Uint64)>] db: int) : int
+val sqlite3_close_v2 (db: CHandle<Sqlite3Db>) : int
 
 [<FidelityExtern("sqlite3", "sqlite3_exec", Ret = Sint32)>]
-val sqlite3_exec ([<Abi(Uint64)>] db: int) ([<NullTerminated>] sql: string) ([<Abi(Uint64)>] callback: int) ([<Abi(Uint64)>] arg3: int) ([<Abi(Uint64)>] errMsg: int) : int
+val sqlite3_exec (db: CHandle<Sqlite3Db>) ([<NullTerminated>] sql: string) (callback: Option<CHandle<unit>>) (arg3: Option<CHandle<unit>>) (errMsg: Option<CHandle<unit>>) : int
 
 [<FidelityExtern("sqlite3", "sqlite3_extended_result_codes", Ret = Sint32)>]
-val sqlite3_extended_result_codes ([<Abi(Uint64)>] db: int) ([<Abi(Sint32)>] onoff: int) : int
+val sqlite3_extended_result_codes (db: CHandle<Sqlite3Db>) ([<Abi(Sint32)>] onoff: int) : int
 
 [<FidelityExtern("sqlite3", "sqlite3_last_insert_rowid", Ret = Sint64)>]
-val sqlite3_last_insert_rowid ([<Abi(Uint64)>] db: int) : int
+val sqlite3_last_insert_rowid (db: CHandle<Sqlite3Db>) : int
 
 [<FidelityExtern("sqlite3", "sqlite3_changes64", Ret = Sint64)>]
-val sqlite3_changes64 ([<Abi(Uint64)>] db: int) : int
+val sqlite3_changes64 (db: CHandle<Sqlite3Db>) : int
 
 [<FidelityExtern("sqlite3", "sqlite3_total_changes64", Ret = Sint64)>]
-val sqlite3_total_changes64 ([<Abi(Uint64)>] db: int) : int
+val sqlite3_total_changes64 (db: CHandle<Sqlite3Db>) : int
 
 [<FidelityExtern("sqlite3", "sqlite3_interrupt", Ret = Void)>]
-val sqlite3_interrupt ([<Abi(Uint64)>] db: int) : unit
+val sqlite3_interrupt (db: CHandle<Sqlite3Db>) : unit
 
 [<FidelityExtern("sqlite3", "sqlite3_busy_timeout", Ret = Sint32)>]
-val sqlite3_busy_timeout ([<Abi(Uint64)>] db: int) ([<Abi(Sint32)>] ms: int) : int
+val sqlite3_busy_timeout (db: CHandle<Sqlite3Db>) ([<Abi(Sint32)>] ms: int) : int
 
 [<FidelityExtern("sqlite3", "sqlite3_errcode", Ret = Sint32)>]
-val sqlite3_errcode ([<Abi(Uint64)>] db: int) : int
+val sqlite3_errcode (db: CHandle<Sqlite3Db>) : int
 
 [<FidelityExtern("sqlite3", "sqlite3_extended_errcode", Ret = Sint32)>]
-val sqlite3_extended_errcode ([<Abi(Uint64)>] db: int) : int
+val sqlite3_extended_errcode (db: CHandle<Sqlite3Db>) : int
 
-[<FidelityExtern("sqlite3", "sqlite3_errmsg", Ret = Sint64)>]
-val sqlite3_errmsg ([<Abi(Uint64)>] db: int) : int
+[<FidelityExtern("sqlite3", "sqlite3_errmsg", Ret = NullTerminated)>]
+val sqlite3_errmsg (db: CHandle<Sqlite3Db>) : Option<ReadOnlyView<int>>
 
 [<FidelityExtern("sqlite3", "sqlite3_get_autocommit", Ret = Sint32)>]
-val sqlite3_get_autocommit ([<Abi(Uint64)>] db: int) : int
+val sqlite3_get_autocommit (db: CHandle<Sqlite3Db>) : int
 
 [<FidelityExtern("sqlite3", "sqlite3_file_control", Ret = Sint32)>]
-val sqlite3_file_control ([<Abi(Uint64)>] db: int) ([<NullTerminated>] zDbName: string) ([<Abi(Sint32)>] op: int) ([<Abi(Uint64)>] pArg: int) : int
+val sqlite3_file_control_int (db: CHandle<Sqlite3Db>) ([<NullTerminated>] zDbName: string) ([<Abi(Sint32)>] op: int) ([<Abi(Sint32)>] pArg: byref<int>) : int
 
 [<FidelityExtern("sqlite3", "sqlite3_wal_checkpoint_v2", Ret = Sint32)>]
-val sqlite3_wal_checkpoint_v2 ([<Abi(Uint64)>] db: int) ([<NullTerminated>] zDb: string) ([<Abi(Sint32)>] eMode: int) ([<Abi(Uint64)>] pnLog: int) ([<Abi(Uint64)>] pnCkpt: int) : int
+val sqlite3_wal_checkpoint_v2 (db: CHandle<Sqlite3Db>) ([<NullTerminated>] zDb: string) ([<Abi(Sint32)>] eMode: int) ([<Abi(Sint32)>] pnLog: outref<int>) ([<Abi(Sint32)>] pnCkpt: outref<int>) : int
 
-[<FidelityExtern("sqlite3", "sqlite3_malloc", Ret = Sint64)>]
-val sqlite3_malloc ([<Abi(Sint32)>] n: int) : int
+[<FidelityExtern("sqlite3", "sqlite3_malloc")>]
+val sqlite3_malloc_cursor ([<Abi(Sint32)>] n: int) : Option<CHandle<Sqlite3BtCursor>>
 
 [<FidelityExtern("sqlite3", "sqlite3_free", Ret = Void)>]
-val sqlite3_free ([<Abi(Uint64)>] p: int) : unit
+val sqlite3_free_cursor (p: CHandle<Sqlite3BtCursor>) : unit
 
 // ---- Ruling-8-compliant opaque B-tree cursor functions (zero private struct field mutation) ----
 
-[<FidelityExtern("sqlite3", "sqlite3DbNameToBtree", Ret = Sint64)>]
-val sqlite3DbNameToBtree ([<Abi(Uint64)>] db: int) ([<NullTerminated>] zDbName: string) : int
+[<FidelityExtern("sqlite3", "sqlite3DbNameToBtree")>]
+val sqlite3DbNameToBtree (db: CHandle<Sqlite3Db>) ([<NullTerminated>] zDbName: string) : Option<CHandle<Sqlite3Btree>>
 
 [<FidelityExtern("sqlite3", "sqlite3BtreeCursorSize", Ret = Sint32)>]
 val sqlite3BtreeCursorSize () : int
 
 [<FidelityExtern("sqlite3", "sqlite3BtreeCursorZero", Ret = Void)>]
-val sqlite3BtreeCursorZero ([<Abi(Uint64)>] cur: int) : unit
+val sqlite3BtreeCursorZero (cur: CHandle<Sqlite3BtCursor>) : unit
 
 [<FidelityExtern("sqlite3", "sqlite3BtreeBeginTrans", Ret = Sint32)>]
-val sqlite3BtreeBeginTrans ([<Abi(Uint64)>] btree: int) ([<Abi(Sint32)>] wrflag: int) ([<Abi(Uint64)>] pSchemaVersion: int) : int
+val sqlite3BtreeBeginTrans (btree: CHandle<Sqlite3Btree>) ([<Abi(Sint32)>] wrflag: int) (pSchemaVersion: Option<CHandle<unit>>) : int
 
 [<FidelityExtern("sqlite3", "sqlite3BtreeCommit", Ret = Sint32)>]
-val sqlite3BtreeCommit ([<Abi(Uint64)>] btree: int) : int
+val sqlite3BtreeCommit (btree: CHandle<Sqlite3Btree>) : int
 
 [<FidelityExtern("sqlite3", "sqlite3BtreeCursor", Ret = Sint32)>]
-val sqlite3BtreeCursor ([<Abi(Uint64)>] btree: int) ([<Abi(Uint32)>] iTable: int) ([<Abi(Sint32)>] wrFlag: int) ([<Abi(Uint64)>] pKeyInfo: int) ([<Abi(Uint64)>] pCur: int) : int
+val sqlite3BtreeCursor (btree: CHandle<Sqlite3Btree>) ([<Abi(Uint32)>] iTable: int) ([<Abi(Sint32)>] wrFlag: int) (pKeyInfo: Option<CHandle<Sqlite3KeyInfo>>) (pCur: CHandle<Sqlite3BtCursor>) : int
 
 [<FidelityExtern("sqlite3", "sqlite3BtreeCloseCursor", Ret = Sint32)>]
-val sqlite3BtreeCloseCursor ([<Abi(Uint64)>] pCur: int) : int
+val sqlite3BtreeCloseCursor (pCur: CHandle<Sqlite3BtCursor>) : int
 
 [<FidelityExtern("sqlite3", "sqlite3BtreeTableMoveto", Ret = Sint32)>]
-val sqlite3BtreeTableMoveto ([<Abi(Uint64)>] pCur: int) ([<Abi(Sint64)>] intKey: int) ([<Abi(Sint32)>] biasRight: int) ([<Abi(Uint64)>] pRes: int) : int
+val sqlite3BtreeTableMoveto (pCur: CHandle<Sqlite3BtCursor>) ([<Abi(Sint64)>] intKey: int) ([<Abi(Sint32)>] biasRight: int) ([<Abi(Sint32)>] pRes: outref<int>) : int
 
 [<FidelityExtern("sqlite3", "sqlite3BtreeIndexMoveto", Ret = Sint32)>]
-val sqlite3BtreeIndexMoveto ([<Abi(Uint64)>] pCur: int) ([<Abi(Uint64)>] pIdxKey: int) ([<Abi(Uint64)>] pRes: int) : int
+val sqlite3BtreeIndexMoveto (pCur: CHandle<Sqlite3BtCursor>) (pIdxKey: CHandle<Sqlite3UnpackedRecord>) ([<Abi(Sint32)>] pRes: outref<int>) : int
 
 [<FidelityExtern("sqlite3", "sqlite3BtreeFirst", Ret = Sint32)>]
-val sqlite3BtreeFirst ([<Abi(Uint64)>] pCur: int) ([<Abi(Uint64)>] pRes: int) : int
+val sqlite3BtreeFirst (pCur: CHandle<Sqlite3BtCursor>) ([<Abi(Sint32)>] pRes: outref<int>) : int
 
 [<FidelityExtern("sqlite3", "sqlite3BtreeLast", Ret = Sint32)>]
-val sqlite3BtreeLast ([<Abi(Uint64)>] pCur: int) ([<Abi(Uint64)>] pRes: int) : int
+val sqlite3BtreeLast (pCur: CHandle<Sqlite3BtCursor>) ([<Abi(Sint32)>] pRes: outref<int>) : int
 
 [<FidelityExtern("sqlite3", "sqlite3BtreeNext", Ret = Sint32)>]
-val sqlite3BtreeNext ([<Abi(Uint64)>] pCur: int) ([<Abi(Sint32)>] flags: int) : int
+val sqlite3BtreeNext (pCur: CHandle<Sqlite3BtCursor>) ([<Abi(Sint32)>] flags: int) : int
 
 [<FidelityExtern("sqlite3", "sqlite3BtreePrevious", Ret = Sint32)>]
-val sqlite3BtreePrevious ([<Abi(Uint64)>] pCur: int) ([<Abi(Sint32)>] flags: int) : int
+val sqlite3BtreePrevious (pCur: CHandle<Sqlite3BtCursor>) ([<Abi(Sint32)>] flags: int) : int
 
 [<FidelityExtern("sqlite3", "sqlite3BtreeEof", Ret = Sint32)>]
-val sqlite3BtreeEof ([<Abi(Uint64)>] pCur: int) : int
+val sqlite3BtreeEof (pCur: CHandle<Sqlite3BtCursor>) : int
 
 [<FidelityExtern("sqlite3", "sqlite3BtreeIntegerKey", Ret = Sint64)>]
-val sqlite3BtreeIntegerKey ([<Abi(Uint64)>] pCur: int) : int
+val sqlite3BtreeIntegerKey (pCur: CHandle<Sqlite3BtCursor>) : int
 
-[<FidelityExtern("sqlite3", "sqlite3BtreePayloadFetch", Ret = Sint64)>]
-val sqlite3BtreePayloadFetch ([<Abi(Uint64)>] pCur: int) ([<Abi(Uint64)>] pAmt: int) : int
+[<FidelityExtern("sqlite3", "sqlite3BtreePayloadFetch", RetBytesLenParam = 1)>]
+val sqlite3BtreePayloadFetch (pCur: CHandle<Sqlite3BtCursor>) ([<Abi(Uint32)>] pAmt: outref<int>) : ReadOnlyView<int>
 
 [<FidelityExtern("sqlite3", "sqlite3BtreePayloadSize", Ret = Uint32)>]
-val sqlite3BtreePayloadSize ([<Abi(Uint64)>] pCur: int) : int
+val sqlite3BtreePayloadSize (pCur: CHandle<Sqlite3BtCursor>) : int
 
 [<FidelityExtern("sqlite3", "sqlite3BtreePayload", Ret = Sint32)>]
-val sqlite3BtreePayload ([<Abi(Uint64)>] pCur: int) ([<Abi(Uint32)>] offset: int) ([<Abi(Uint32)>] amt: int) ([<Abi(Uint64)>] pBuf: int) : int
+val sqlite3BtreePayload (pCur: CHandle<Sqlite3BtCursor>) ([<Abi(Uint32)>] offset: int) ([<Abi(Uint32)>] amt: int) ([<Abi(Uint8)>] pBuf: View<int>) : int
 
-[<FidelityExtern("sqlite3", "sqlite3KeyInfoAlloc", Ret = Sint64)>]
-val sqlite3KeyInfoAlloc ([<Abi(Uint64)>] db: int) ([<Abi(Sint32)>] nKeyField: int) ([<Abi(Sint32)>] nAllField: int) : int
+[<FidelityExtern("sqlite3", "sqlite3KeyInfoAlloc")>]
+val sqlite3KeyInfoAlloc (db: CHandle<Sqlite3Db>) ([<Abi(Sint32)>] nKeyField: int) ([<Abi(Sint32)>] nAllField: int) : Option<CHandle<Sqlite3KeyInfo>>
 
 [<FidelityExtern("sqlite3", "sqlite3KeyInfoUnref", Ret = Void)>]
-val sqlite3KeyInfoUnref ([<Abi(Uint64)>] pKeyInfo: int) : unit
+val sqlite3KeyInfoUnref (pKeyInfo: CHandle<Sqlite3KeyInfo>) : unit
 
-[<FidelityExtern("sqlite3", "sqlite3VdbeAllocUnpackedRecord", Ret = Sint64)>]
-val sqlite3VdbeAllocUnpackedRecord ([<Abi(Uint64)>] pKeyInfo: int) : int
+[<FidelityExtern("sqlite3", "sqlite3VdbeAllocUnpackedRecord")>]
+val sqlite3VdbeAllocUnpackedRecord (pKeyInfo: CHandle<Sqlite3KeyInfo>) : Option<CHandle<Sqlite3UnpackedRecord>>
 
 [<FidelityExtern("sqlite3", "sqlite3VdbeRecordUnpack", Ret = Void)>]
-val sqlite3VdbeRecordUnpack ([<Abi(Sint32)>] nKey: int) ([<Abi(Uint64)>] pKey: int) ([<Abi(Uint64)>] pUnpacked: int) : unit
+val sqlite3VdbeRecordUnpack ([<Abi(Sint32)>] nKey: int) ([<Abi(Uint8)>] pKey: ReadOnlyView<int>) (pUnpacked: CHandle<Sqlite3UnpackedRecord>) : unit
 
 [<FidelityExtern("sqlite3", "sqlite3DbFreeNN", Ret = Void)>]
-val sqlite3DbFreeNN ([<Abi(Uint64)>] db: int) ([<Abi(Uint64)>] p: int) : unit
+val sqlite3DbFreeNN (db: CHandle<Sqlite3Db>) (p: CHandle<Sqlite3UnpackedRecord>) : unit

@@ -1,5 +1,5 @@
 // Zone B (Storage Seam): SQLite 3.54.1 lifecycle, typed PreparedStmts record, and durable write operations.
-// Returns domain enums (`DbHealthStatus`, `LikeOutcome`) — never raw HTTP status codes.
+// Pure-NTU Clef FFI: opaque CHandle<Sqlite3Db> / CHandle<Sqlite3Stmt>, zero-copy View.slice binds, zero raw pointers.
 module ChallengeServer.Database
 
 open Fidelity.SQLite.Types
@@ -8,160 +8,157 @@ open Fidelity.SQLite.Statement
 open ChallengeServer.Domain
 open ChallengeServer.Http
 open ChallengeServer.PosixHost
-open ChallengeServer.PageCache
 open ChallengeServer.BTree
 
 type PreparedStmts = {
-    mutable Health: int
-    mutable InsertPost: int
-    mutable InsertLike: int
-    mutable BeginTx: int
-    mutable CommitTx: int
-    mutable RollbackTx: int
+    mutable Health: Option<CHandle<Sqlite3Stmt>>
+    mutable InsertPost: Option<CHandle<Sqlite3Stmt>>
+    mutable InsertLike: Option<CHandle<Sqlite3Stmt>>
+    mutable BeginTx: Option<CHandle<Sqlite3Stmt>>
+    mutable CommitTx: Option<CHandle<Sqlite3Stmt>>
+    mutable RollbackTx: Option<CHandle<Sqlite3Stmt>>
 }
 
 let createEmptyStmts () : PreparedStmts = {
-    Health = 0; InsertPost = 0; InsertLike = 0; BeginTx = 0; CommitTx = 0; RollbackTx = 0
+    Health = None; InsertPost = None; InsertLike = None; BeginTx = None; CommitTx = None; RollbackTx = None
 }
 
-let execPragma (db: int) (sql: string) : bool =
-    sqlite3_exec db sql 0 0 0 = SQLITE_OK
+let execPragma (db: CHandle<Sqlite3Db>) (sql: string) : bool =
+    sqlite3_exec db sql None None None = SQLITE_OK
 
-let prepareOne (db: int) (sql: string) : int =
-    let outStmt : int array = Array.zeroCreate 1
-    let rc = sqlite3_prepare_v3 db sql sql.Length SQLITE_PREPARE_PERSISTENT outStmt 0
-    if rc = SQLITE_OK && outStmt.[0] <> 0 then outStmt.[0]
-    else
-        if outStmt.[0] <> 0 then
-            let _ = sqlite3_finalize outStmt.[0]
-            ()
-        0
-
-let finalizeOne (stmt: int) : unit =
-    if stmt <> 0 then
-        let _ = sqlite3_finalize stmt
-        ()
-
-let closeDatabase (db: int) (stmts: PreparedStmts) : unit =
-    finalizeOne stmts.Health; stmts.Health <- 0
-    finalizeOne stmts.InsertPost; stmts.InsertPost <- 0
-    finalizeOne stmts.InsertLike; stmts.InsertLike <- 0
-    finalizeOne stmts.BeginTx; stmts.BeginTx <- 0
-    finalizeOne stmts.CommitTx; stmts.CommitTx <- 0
-    finalizeOne stmts.RollbackTx; stmts.RollbackTx <- 0
-    if db <> 0 then
-        let _ = sqlite3_close_v2 db
-        ()
-
-let openDatabase (stmts: PreparedStmts) : int =
-    // The pcache2 backend must be registered before sqlite3_initialize; refuse to open on failure
-    // rather than run on the built-in cache.
-    let pcRc = installPageCache ()
-    let _ = sqlite3_initialize ()
-    let pathPtr = c_getenv "SQLITE_PATH"
-    if pathPtr = 0 || pcRc <> SQLITE_OK then 0
-    else
-        let dbOut : int array = Array.zeroCreate 1
-        let rc = sqlite3_open_v2_ptr pathPtr dbOut (SQLITE_OPEN_READWRITE ||| SQLITE_OPEN_NOMUTEX) (strAddr "unix-excl")
-        let db = dbOut.[0]
-        if rc <> SQLITE_OK || db = 0 then
-            if db <> 0 then
-                let _ = sqlite3_close_v2 db
-                ()
-            0
+let prepareOne (db: CHandle<Sqlite3Db>) (sql: string) : Option<CHandle<Sqlite3Stmt>> =
+    let mutable outStmt : Option<CHandle<Sqlite3Stmt>> = None
+    let rc = sqlite3_prepare_v3 db sql sql.Length SQLITE_PREPARE_PERSISTENT &outStmt None
+    match outStmt with
+    | Some s ->
+        if rc = SQLITE_OK then Some s
         else
-            let pragmasOk =
-                execPragma db "PRAGMA journal_mode=WAL"
-                && execPragma db "PRAGMA synchronous=NORMAL"
-                && execPragma db "PRAGMA temp_store=MEMORY"
-                && execPragma db "PRAGMA cache_size=-131072"
-                && execPragma db "PRAGMA mmap_size=0"
-                && execPragma db "PRAGMA wal_autocheckpoint=0"
-                && (sqlite3_busy_timeout db 5000 = SQLITE_OK)
-            if not pragmasOk then
-                closeDatabase db stmts
-                0
-            else
-                stmts.Health <- prepareOne db "SELECT 1"
-                stmts.InsertPost <- prepareOne db "INSERT INTO posts (user_id, body, created_at) VALUES (?1, ?2, ?3)"
-                stmts.InsertLike <- prepareOne db "INSERT INTO likes (user_id, post_id) VALUES (?1, ?2) ON CONFLICT (user_id, post_id) DO NOTHING"
-                stmts.BeginTx <- prepareOne db "BEGIN"
-                stmts.CommitTx <- prepareOne db "COMMIT"
-                stmts.RollbackTx <- prepareOne db "ROLLBACK"
-                let allPrep =
-                    stmts.Health <> 0 && stmts.InsertPost <> 0 && stmts.InsertLike <> 0
-                    && stmts.BeginTx <> 0 && stmts.CommitTx <> 0 && stmts.RollbackTx <> 0
-                if allPrep then
-                    let chunkBuf : int array = Array.zeroCreate 1
-                    let chunkAddr = i64Addr chunkBuf
-                    storeU32 chunkAddr 67108864
-                    let _ = sqlite3_file_control db "main" SQLITE_FCNTL_CHUNK_SIZE chunkAddr
-                    let fd = c_open_ptr pathPtr (O_RDONLY ||| O_CLOEXEC) 0
-                    if fd >= 0 then
-                        let _ = sysFadviseDontneed fd
-                        let _ = c_close fd
-                        ()
-                    db
-                else
-                    closeDatabase db stmts
-                    0
+            let _ = sqlite3_finalize s
+            None
+    | None -> None
 
-let execTxStmt (stmt: int) : bool =
-    if stmt = 0 then false
-    else
+let finalizeOne (stmtOpt: Option<CHandle<Sqlite3Stmt>>) : unit =
+    match stmtOpt with
+    | Some s ->
+        let _ = sqlite3_finalize s
+        ()
+    | None -> ()
+
+let closeDatabase (db: CHandle<Sqlite3Db>) (stmts: PreparedStmts) : unit =
+    finalizeOne stmts.Health; stmts.Health <- None
+    finalizeOne stmts.InsertPost; stmts.InsertPost <- None
+    finalizeOne stmts.InsertLike; stmts.InsertLike <- None
+    finalizeOne stmts.BeginTx; stmts.BeginTx <- None
+    finalizeOne stmts.CommitTx; stmts.CommitTx <- None
+    finalizeOne stmts.RollbackTx; stmts.RollbackTx <- None
+    let _ = sqlite3_close_v2 db
+    ()
+
+let openDatabase (stmts: PreparedStmts) : Option<CHandle<Sqlite3Db>> =
+    let _ = sqlite3_initialize ()
+    match c_getenv "SQLITE_PATH" with
+    | None -> None
+    | Some dbPath ->
+        let mutable dbOpt : Option<CHandle<Sqlite3Db>> = None
+        let rc = sqlite3_open_v2 dbPath &dbOpt (SQLITE_OPEN_READWRITE ||| SQLITE_OPEN_NOMUTEX) "unix-excl"
+        match dbOpt with
+        | None -> None
+        | Some db ->
+            if rc <> SQLITE_OK then
+                let _ = sqlite3_close_v2 db
+                None
+            else
+                let pragmasOk =
+                    execPragma db "PRAGMA journal_mode=WAL"
+                    && execPragma db "PRAGMA synchronous=NORMAL"
+                    && execPragma db "PRAGMA temp_store=MEMORY"
+                    && execPragma db "PRAGMA cache_size=-131072"
+                    && execPragma db "PRAGMA mmap_size=0"
+                    && execPragma db "PRAGMA wal_autocheckpoint=0"
+                    && (sqlite3_busy_timeout db 5000 = SQLITE_OK)
+                if not pragmasOk then
+                    closeDatabase db stmts
+                    None
+                else
+                    stmts.Health <- prepareOne db "SELECT 1"
+                    stmts.InsertPost <- prepareOne db "INSERT INTO posts (user_id, body, created_at) VALUES (?1, ?2, ?3)"
+                    stmts.InsertLike <- prepareOne db "INSERT INTO likes (user_id, post_id) VALUES (?1, ?2) ON CONFLICT (user_id, post_id) DO NOTHING"
+                    stmts.BeginTx <- prepareOne db "BEGIN"
+                    stmts.CommitTx <- prepareOne db "COMMIT"
+                    stmts.RollbackTx <- prepareOne db "ROLLBACK"
+                    let allPrep =
+                        Option.isSome stmts.Health && Option.isSome stmts.InsertPost && Option.isSome stmts.InsertLike
+                        && Option.isSome stmts.BeginTx && Option.isSome stmts.CommitTx && Option.isSome stmts.RollbackTx
+                    if allPrep then
+                        let mutable chunkSz = 67108864
+                        let _ = sqlite3_file_control_int db "main" SQLITE_FCNTL_CHUNK_SIZE &chunkSz
+                        let fd = c_open dbPath (O_RDONLY ||| O_CLOEXEC) 0
+                        if fd >= 0 then
+                            let _ = c_posix_fadvise fd 0 0 POSIX_FADV_DONTNEED
+                            let _ = c_close fd
+                            ()
+                        Some db
+                    else
+                        closeDatabase db stmts
+                        None
+
+let execTxStmt (stmtOpt: Option<CHandle<Sqlite3Stmt>>) : bool =
+    match stmtOpt with
+    | None -> false
+    | Some stmt ->
         let rc = sqlite3_step stmt
         let rrc = sqlite3_reset stmt
         rc = SQLITE_DONE && rrc = SQLITE_OK
 
 let checkHealth (stmts: PreparedStmts) : DbHealthStatus =
-    let stmt = stmts.Health
-    if stmt = 0 then DbHealthStatus.Degraded
-    else
+    match stmts.Health with
+    | None -> DbHealthStatus.Degraded
+    | Some stmt ->
         let rc = sqlite3_step stmt
         let v = if rc = SQLITE_ROW then sqlite3_column_int stmt 0 else 0
         let rrc = sqlite3_reset stmt
         if rc = SQLITE_ROW && v = 1 && rrc = SQLITE_OK then DbHealthStatus.Healthy
         else DbHealthStatus.Degraded
 
-/// Fast 1-step durable `POST /posts` (no RETURNING ephemeral table, zero-copy SQLITE_STATIC slice bind).
+/// Fast 1-step durable `POST /posts` (no RETURNING ephemeral table, zero-copy SQLITE_STATIC ReadOnlyView slice bind).
 /// Writes 201 JSON straight into `tx[startPos..]`. Returns `endPos` or -1 on error.
-let createPostDirectSlice (db: int) (stmts: PreparedStmts) (userId: int)
+let createPostDirectSlice (db: CHandle<Sqlite3Db>) (stmts: PreparedStmts) (userId: int)
                           (workPool: int array) (bodyOff: int) (bodyLen: int)
                           (nameOff: int) (nameLen: int) (isoOff: int)
-                          (tx: int array) (txBase: int) (cap: int) (startPos: int) (lits: JsonLiterals) : int =
-    let stmt = stmts.InsertPost
-    if stmt = 0 then -1
-    else
-        let wpBase = bufAddr workPool
-        let bodyPtr = wpBase + bodyOff
-        let isoPtr = wpBase + isoOff
+                          (tx: int array) (cap: int) (startPos: int) : int =
+    match stmts.InsertPost with
+    | None -> -1
+    | Some stmt ->
+        let wpView = View.asReadOnly (View.ofArray workPool)
+        let bodySlice = View.slice bodyOff (bodyOff + bodyLen - 1) wpView
+        let isoSlice = View.slice isoOff (isoOff + 23) wpView
         let b1 = sqlite3_bind_int64 stmt 1 userId
-        let b2 = if b1 = SQLITE_OK then sqlite3_bind_text_ptr stmt 2 bodyPtr bodyLen SQLITE_STATIC else SQLITE_ERROR
-        let b3 = if b2 = SQLITE_OK then sqlite3_bind_text_ptr stmt 3 isoPtr 24 SQLITE_STATIC else SQLITE_ERROR
+        let b2 = if b1 = SQLITE_OK then sqlite3_bind_text stmt 2 bodySlice bodyLen SQLITE_STATIC else SQLITE_ERROR
+        let b3 = if b2 = SQLITE_OK then sqlite3_bind_text stmt 3 isoSlice 24 SQLITE_STATIC else SQLITE_ERROR
         let rc = if b3 = SQLITE_OK then sqlite3_step stmt else SQLITE_ERROR
         let id = if rc = SQLITE_DONE then sqlite3_last_insert_rowid db else 0
         let rrc = sqlite3_reset stmt
         if rc = SQLITE_DONE && rrc = SQLITE_OK && id > 0 then
-            let p0 = copyLit txBase cap startPos lits.PostOpen 14
+            let p0 = copyLit tx cap startPos litPostOpen 14
             let p1 = appendInt64 tx cap p0 id
-            let p2 = copyLit txBase cap p1 lits.BodyKey 9
+            let p2 = copyLit tx cap p1 litBodyKey 9
             let p3 = appendEscapedBytesInner tx cap p2 workPool bodyOff bodyLen
-            let p4 = copyLit txBase cap p3 lits.CreatedKey 16
+            let p4 = copyLit tx cap p3 litCreatedKey 16
             let p5 =
-                if p4 < 0 || p4 + 24 > cap then -1
+                if p4 < 0 || p4 + 24 > cap || p4 + 24 > tx.Length || isoOff + 24 > workPool.Length then -1
                 else
-                    memcpyRaw (txBase + p4) isoPtr 24
+                    Array.blit workPool isoOff tx p4 24
                     p4 + 24
-            let p6 = copyLit txBase cap p5 lits.AuthorKey 12
+            let p6 = copyLit tx cap p5 litAuthorKey 12
             let p7 = appendEscapedBytesInner tx cap p6 workPool nameOff nameLen
-            copyLit txBase cap p7 lits.LikesZero 18
+            copyLit tx cap p7 litLikesZero 18
         else -1
 
 /// Durable `POST /posts/:id/like` returning domain `LikeOutcome`; checks post existence via direct B-tree seek first (zero VDBE subquery).
-let likePost (db: int) (stmts: PreparedStmts) (bt: BTreeState) (userId: int) (postId: int) : LikeOutcome =
-    let stmt = stmts.InsertLike
-    if stmt = 0 then LikeOutcome.Error
-    else
+let likePost (db: CHandle<Sqlite3Db>) (stmts: PreparedStmts) (bt: BTreeState) (userId: int) (postId: int) : LikeOutcome =
+    match stmts.InsertLike with
+    | None -> LikeOutcome.Error
+    | Some stmt ->
         match btreePostExists bt postId with
         | DbReadStatus.NotFound -> LikeOutcome.PostNotFound
         | DbReadStatus.Found ->

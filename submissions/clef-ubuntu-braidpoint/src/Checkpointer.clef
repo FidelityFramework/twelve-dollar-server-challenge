@@ -1,7 +1,7 @@
 // Zone B (Thin Host Seam): Off-loop nice-5 PASSIVE WAL checkpointer thread.
-// - Retries safely on -EINTR so signals never strand CK_BUSY = 1.
+// - Pure Clef `FnPtr.ofFunction` + `c_pthread_create` / `c_pthread_join` + `Atomic.*` (zero clef_rt, zero raw pointers).
+// - Retries safely on EINTR so signals never strand CK_BUSY = 1.
 // - Never commits on its own connection so the reactor's SQLite page cache is never invalidated.
-// - Clean CK_EXITED atomic shutdown handshake: never closes eventfds while checkpointer thread is alive.
 module ChallengeServer.Checkpointer
 
 open Fidelity.SQLite.Types
@@ -10,113 +10,99 @@ open ChallengeServer.PosixHost
 
 let literal SQLITE_CHECKPOINT_PASSIVE = 0
 
-// Shared atomic 64-bit word offsets inside CheckpointerState.Ctx (9 words)
-let literal CK_PATH_PTR = 0
-let literal CK_WAKE_EFD = 1
-let literal CK_DONE_EFD = 2
-let literal CK_STOP = 3
-let literal CK_BUSY = 4
-let literal CK_LOG_FRAMES = 5
-let literal CK_CKPT_FRAMES = 6
-let literal CK_FAILED = 7
-let literal CK_EXITED = 8
-let literal CK_LEN = 9
+// Shared atomic 64-bit word indices inside module-level `ckCtx`
+let literal CK_WAKE_EFD = 0
+let literal CK_DONE_EFD = 1
+let literal CK_STOP = 2
+let literal CK_BUSY = 3
+let literal CK_LOG_FRAMES = 4
+let literal CK_CKPT_FRAMES = 5
+let literal CK_FAILED = 6
+let literal CK_LEN = 7
+
+let ckCtx : int array = Array.zeroCreate CK_LEN
+let ckPathHolder : string array = Array.create 1 ""
 
 type CheckpointerState = {
-    Ctx: int array
-    CtxAddr: int
     WakeBuf: int array
-    WakeBufAddr: int
     DrainBuf: int array
-    DrainBufAddr: int
+    mutable ThreadId: int
     mutable Active: bool
 }
 
-/// Entry point invoked by LLVM IR pthread trampoline `@__clef_ckpt_trampoline`.
-let checkpointerThreadMain (ctxAddr: int) : int =
-    if ctxAddr = 0 then 0
-    else
-        let _ = sysSetPriorityNice 5
-        let pathPtr = loadI64 (ctxAddr + CK_PATH_PTR * 8)
-        let wakeEfd = loadI64 (ctxAddr + CK_WAKE_EFD * 8)
-        let doneEfd = loadI64 (ctxAddr + CK_DONE_EFD * 8)
-        let dbOut : int array = Array.zeroCreate 1
-        let rc = sqlite3_open_v2_ptr pathPtr dbOut (SQLITE_OPEN_READWRITE ||| SQLITE_OPEN_NOMUTEX) (strAddr "unix-excl")
-        let ckDb = dbOut.[0]
-        if rc <> SQLITE_OK || ckDb = 0 then
-            if ckDb <> 0 then
-                let _ = sqlite3_close_v2 ckDb
-                ()
-            storeRelI64 (ctxAddr + CK_FAILED * 8) 1
-            storeRelI64 (ctxAddr + CK_BUSY * 8) 0
-            storeRelI64 (ctxAddr + CK_EXITED * 8) 1
-            -1
+/// Top-level POSIX thread entry point passed via `FnPtr.ofFunction` to `pthread_create`.
+let checkpointerThreadMain (arg: Option<CHandle<unit>>) : Option<CHandle<unit>> =
+    let _ = c_setpriority PRIO_PROCESS 0 5
+    let path = ckPathHolder.[0]
+    let wakeEfd = Atomic.Acquire.loadAt ckCtx CK_WAKE_EFD
+    let doneEfd = Atomic.Acquire.loadAt ckCtx CK_DONE_EFD
+    let mutable dbOpt : Option<CHandle<Sqlite3Db>> = None
+    let rc = sqlite3_open_v2 path &dbOpt (SQLITE_OPEN_READWRITE ||| SQLITE_OPEN_NOMUTEX) "unix-excl"
+    match dbOpt with
+    | None ->
+        Atomic.Release.storeAt ckCtx CK_FAILED 1
+        Atomic.Release.storeAt ckCtx CK_BUSY 0
+        None
+    | Some ckDb ->
+        if rc <> SQLITE_OK then
+            let _ = sqlite3_close_v2 ckDb
+            Atomic.Release.storeAt ckCtx CK_FAILED 1
+            Atomic.Release.storeAt ckCtx CK_BUSY 0
+            None
         else
-            let _ = sqlite3_exec ckDb "PRAGMA cache_size=-8192" 0 0 0
-            let _ = sqlite3_exec ckDb "PRAGMA mmap_size=0" 0 0 0
-            let _ = sqlite3_exec ckDb "PRAGMA wal_autocheckpoint=0" 0 0 0
-            let _ = sqlite3_exec ckDb "PRAGMA synchronous=NORMAL" 0 0 0
-            let scratch : int array = Array.zeroCreate 4
-            let scAddr = i64Addr scratch
-            let pnLog = scAddr + 8
-            let pnCkpt = scAddr + 16
+            let _ = sqlite3_exec ckDb "PRAGMA cache_size=-8192" None None None
+            let _ = sqlite3_exec ckDb "PRAGMA mmap_size=0" None None None
+            let _ = sqlite3_exec ckDb "PRAGMA wal_autocheckpoint=0" None None None
+            let _ = sqlite3_exec ckDb "PRAGMA synchronous=NORMAL" None None None
+            let ioBuf : int array = Array.zeroCreate 1
             let mutable running = true
             while running do
-                let n = sysReadRaw wakeEfd scAddr 8
-                if n = -EINTR then
-                    ()
-                elif n <= 0 || loadAcqI64 (ctxAddr + CK_STOP * 8) <> 0 then
+                let n = c_read_i64 wakeEfd ioBuf 8
+                if n < 0 then
+                    if Atomic.Acquire.loadAt ckCtx CK_STOP <> 0 then
+                        running <- false
+                elif n = 0 || Atomic.Acquire.loadAt ckCtx CK_STOP <> 0 then
                     running <- false
                 else
-                    storeU32 pnLog 0
-                    storeU32 pnCkpt 0
-                    let _ = sqlite3_wal_checkpoint_v2 ckDb "main" SQLITE_CHECKPOINT_PASSIVE pnLog pnCkpt
-                    let logF = loadI32 pnLog
-                    let ckF = loadI32 pnCkpt
-                    storeRelI64 (ctxAddr + CK_LOG_FRAMES * 8) logF
-                    storeRelI64 (ctxAddr + CK_CKPT_FRAMES * 8) ckF
-                    storeRelI64 (ctxAddr + CK_BUSY * 8) 0
-                    if loadAcqI64 (ctxAddr + CK_STOP * 8) <> 0 then
+                    let mutable logF = 0
+                    let mutable ckF = 0
+                    let _ = sqlite3_wal_checkpoint_v2 ckDb "main" SQLITE_CHECKPOINT_PASSIVE &logF &ckF
+                    Atomic.Release.storeAt ckCtx CK_LOG_FRAMES logF
+                    Atomic.Release.storeAt ckCtx CK_CKPT_FRAMES ckF
+                    Atomic.Release.storeAt ckCtx CK_BUSY 0
+                    if Atomic.Acquire.loadAt ckCtx CK_STOP <> 0 then
                         running <- false
                     else
-                        let doneVal = if logF > 0 && ckF >= logF then 2 else 1
-                        storeI64 scAddr doneVal
-                        let _ = sysWriteRaw doneEfd scAddr 8
+                        ioBuf.[0] <- if logF > 0 && ckF >= logF then 2 else 1
+                        let _ = c_write_i64 doneEfd ioBuf 8
                         ()
             let _ = sqlite3_close_v2 ckDb
-            storeRelI64 (ctxAddr + CK_EXITED * 8) 1
-            0
+            arg
 
-let startCheckpointer (pathPtr: int) : CheckpointerState =
-    let ctx : int array = Array.zeroCreate CK_LEN
+let startCheckpointer (dbPath: string) : CheckpointerState =
     let wakeBuf : int array = Array.zeroCreate 1
     let drainBuf : int array = Array.zeroCreate 1
-    let ctxAddr = i64Addr ctx
-    let wakeAddr = i64Addr wakeBuf
-    let drainAddr = i64Addr drainBuf
-    let wakeEfd = sysEventfd2 0 EFD_CLOEXEC
-    let doneEfd = sysEventfd2 0 (EFD_CLOEXEC ||| EFD_NONBLOCK)
+    let wakeEfd = c_eventfd 0 EFD_CLOEXEC
+    let doneEfd = c_eventfd 0 (EFD_CLOEXEC ||| EFD_NONBLOCK)
+    let mutable tid = 0
     let mutable active = false
     if wakeEfd >= 0 && doneEfd >= 0 then
-        ctx.[CK_PATH_PTR] <- pathPtr
-        ctx.[CK_WAKE_EFD] <- wakeEfd
-        ctx.[CK_DONE_EFD] <- doneEfd
-        ctx.[CK_STOP] <- 0
-        ctx.[CK_BUSY] <- 0
-        ctx.[CK_LOG_FRAMES] <- 0
-        ctx.[CK_CKPT_FRAMES] <- 0
-        ctx.[CK_FAILED] <- 0
-        ctx.[CK_EXITED] <- 0
-        // Keep checkpointerThreadMain live for Clef's reachability pass without invoking it on the main thread
-        let rc =
-            if ctxAddr = 0 then checkpointerThreadMain 0
-            else spawnCheckpointerThread ctxAddr
+        ckPathHolder.[0] <- dbPath
+        Atomic.Release.storeAt ckCtx CK_WAKE_EFD wakeEfd
+        Atomic.Release.storeAt ckCtx CK_DONE_EFD doneEfd
+        Atomic.Release.storeAt ckCtx CK_STOP 0
+        Atomic.Release.storeAt ckCtx CK_BUSY 0
+        Atomic.Release.storeAt ckCtx CK_LOG_FRAMES 0
+        Atomic.Release.storeAt ckCtx CK_CKPT_FRAMES 0
+        Atomic.Release.storeAt ckCtx CK_FAILED 0
+        let entryFn = FnPtr.ofFunction checkpointerThreadMain
+        let rc = c_pthread_create &tid None entryFn None
         if rc = 0 then active <- true
         else
             let _ = c_close wakeEfd
             let _ = c_close doneEfd
-            ctx.[CK_WAKE_EFD] <- -1
-            ctx.[CK_DONE_EFD] <- -1
+            Atomic.Release.storeAt ckCtx CK_WAKE_EFD (-1)
+            Atomic.Release.storeAt ckCtx CK_DONE_EFD (-1)
     else
         if wakeEfd >= 0 then
             let _ = c_close wakeEfd
@@ -124,63 +110,60 @@ let startCheckpointer (pathPtr: int) : CheckpointerState =
         if doneEfd >= 0 then
             let _ = c_close doneEfd
             ()
-        ctx.[CK_WAKE_EFD] <- -1
-        ctx.[CK_DONE_EFD] <- -1
+        Atomic.Release.storeAt ckCtx CK_WAKE_EFD (-1)
+        Atomic.Release.storeAt ckCtx CK_DONE_EFD (-1)
     {
-        Ctx = ctx
-        CtxAddr = ctxAddr
         WakeBuf = wakeBuf
-        WakeBufAddr = wakeAddr
         DrainBuf = drainBuf
-        DrainBufAddr = drainAddr
+        ThreadId = tid
         Active = active
     }
 
 let drainCheckpointerDone (ck: CheckpointerState) : unit =
-    if ck.Active && ck.Ctx.[CK_DONE_EFD] >= 0 then
-        let _ = sysReadRaw ck.Ctx.[CK_DONE_EFD] ck.DrainBufAddr 8
+    let doneEfd = Atomic.Acquire.loadAt ckCtx CK_DONE_EFD
+    if ck.Active && doneEfd >= 0 then
+        let _ = c_read_i64 doneEfd ck.DrainBuf 8
         ()
 
 let triggerCheckpointer (ck: CheckpointerState) : unit =
     if ck.Active then
         drainCheckpointerDone ck
-        if loadAcqI64 (ck.CtxAddr + CK_BUSY * 8) = 0 then
-            storeRelI64 (ck.CtxAddr + CK_BUSY * 8) 1
+        if Atomic.Acquire.loadAt ckCtx CK_BUSY = 0 then
+            Atomic.Release.storeAt ckCtx CK_BUSY 1
             ck.WakeBuf.[0] <- 1
-            let _ = sysWriteRaw ck.Ctx.[CK_WAKE_EFD] ck.WakeBufAddr 8
+            let wakeEfd = Atomic.Acquire.loadAt ckCtx CK_WAKE_EFD
+            let _ = c_write_i64 wakeEfd ck.WakeBuf 8
             ()
 
 let checkpointerUncheckpointedFrames (ck: CheckpointerState) : int =
     ensure fun r -> r >= 0
     if not ck.Active then 0
     else
-        let logF = loadAcqI64 (ck.CtxAddr + CK_LOG_FRAMES * 8)
-        let ckF = loadAcqI64 (ck.CtxAddr + CK_CKPT_FRAMES * 8)
+        let logF = Atomic.Acquire.loadAt ckCtx CK_LOG_FRAMES
+        let ckF = Atomic.Acquire.loadAt ckCtx CK_CKPT_FRAMES
         let diff = logF - ckF
         if diff > 0 then diff else 0
 
 let checkpointerIsBusy (ck: CheckpointerState) : bool =
-    ck.Active && loadAcqI64 (ck.CtxAddr + CK_BUSY * 8) <> 0
+    ck.Active && Atomic.Acquire.loadAt ckCtx CK_BUSY <> 0
 
 let checkpointerFailed (ck: CheckpointerState) : bool =
-    ck.Active && loadAcqI64 (ck.CtxAddr + CK_FAILED * 8) <> 0
+    ck.Active && Atomic.Acquire.loadAt ckCtx CK_FAILED <> 0
 
-/// Signals shutdown and waits for `CK_EXITED = 1` before closing eventfds (prevents FD-close / UAF race).
+/// Signals shutdown and joins the checkpointer thread via `pthread_join` before closing eventfds.
 let stopCheckpointer (ck: CheckpointerState) : unit =
     if ck.Active then
-        storeRelI64 (ck.CtxAddr + CK_STOP * 8) 1
+        Atomic.Release.storeAt ckCtx CK_STOP 1
         ck.WakeBuf.[0] <- 1
-        let _ = sysWriteRaw ck.Ctx.[CK_WAKE_EFD] ck.WakeBufAddr 8
-        let mutable spins = 0
-        while loadAcqI64 (ck.CtxAddr + CK_EXITED * 8) = 0 && spins < 1000000 do
-            invariant (0 <= spins && spins <= 1000000)
-            decreases (1000000 - spins)
-            spins <- spins + 1
-        if loadAcqI64 (ck.CtxAddr + CK_EXITED * 8) <> 0 then
-            if ck.Ctx.[CK_DONE_EFD] >= 0 then
-                let _ = c_close ck.Ctx.[CK_DONE_EFD]
-                ck.Ctx.[CK_DONE_EFD] <- -1
-            if ck.Ctx.[CK_WAKE_EFD] >= 0 then
-                let _ = c_close ck.Ctx.[CK_WAKE_EFD]
-                ck.Ctx.[CK_WAKE_EFD] <- -1
+        let wakeEfd = Atomic.Acquire.loadAt ckCtx CK_WAKE_EFD
+        let _ = c_write_i64 wakeEfd ck.WakeBuf 8
+        let mutable retOpt : Option<CHandle<unit>> = None
+        let _ = c_pthread_join ck.ThreadId &retOpt
+        let doneEfd = Atomic.Acquire.loadAt ckCtx CK_DONE_EFD
+        if doneEfd >= 0 then
+            let _ = c_close doneEfd
+            Atomic.Release.storeAt ckCtx CK_DONE_EFD (-1)
+        if wakeEfd >= 0 then
+            let _ = c_close wakeEfd
+            Atomic.Release.storeAt ckCtx CK_WAKE_EFD (-1)
         ck.Active <- false

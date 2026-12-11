@@ -1,7 +1,7 @@
-// Zone B (Thin Ring Seam): Pure-Clef Linux multi-ring io_uring + PBUF_RING + 8x512 KiB Refcounted TX Arena.
-// - Idiomatic `for .. in` range loops, verified BitPacked UringUserData decoding.
-// - Single-syscall submit+wait on single-ring steady state (eliminates redundant io_uring_enter calls).
-// - Lean multi-ring sizing (4 rings x 65k = 262k slots, 4 MiB RX + 4 MiB TX).
+// Zone B (Thin Ring Seam): Pure-Clef Linux multi-ring io_uring via liburing-ffi + PBUF_RING + 16x512 KiB Refcounted TX Arena.
+// - ZERO raw kernel pointer math, ZERO clef_rt externs, ZERO awk LLVM-IR surgery.
+// - Zero-copy strided `View.slice` on `rxPool` (PBUF_RING) and `txArena` (`io_uring_prep_send`).
+// - Preserves BUG-092 slab wrap-around protection (`k < TX_SLAB_COUNT`).
 module ChallengeServer.IoUring
 
 open ChallengeServer.Domain
@@ -16,40 +16,16 @@ let literal IORING_SETUP_COOP_TASKRUN = 256
 let literal IORING_SETUP_SINGLE_ISSUER = 4096
 let literal IORING_SETUP_DEFER_TASKRUN = 8192
 
-let literal IORING_FEAT_SINGLE_MMAP = 1
-let literal IORING_SQ_TASKRUN = 2
-
-let literal IORING_OFF_SQ_RING = 0
-let literal IORING_OFF_CQ_RING = 134217728      // 0x08000000
-let literal IORING_OFF_SQES = 268435456         // 0x10000000
-
-let literal IORING_REGISTER_FILES2 = 13
-let literal IORING_REGISTER_PBUF_RING = 22
-let literal IORING_RSRC_REGISTER_SPARSE = 1
-
-let literal IORING_ENTER_GETEVENTS = 1
-let literal IORING_ENTER_EXT_ARG = 8
-
-let literal IORING_OP_ACCEPT = 13
-let literal IORING_OP_ASYNC_CANCEL = 14
-let literal IORING_OP_CLOSE = 19
-let literal IORING_OP_SEND = 26
-let literal IORING_OP_RECV = 27
-let literal IORING_OP_SHUTDOWN = 34
-
 let literal IOSQE_FIXED_FILE = 1
 let literal IOSQE_IO_HARDLINK = 8
 let literal IOSQE_BUFFER_SELECT = 32
 
-let literal IORING_ACCEPT_MULTISHOT = 1
-let literal IORING_RECV_MULTISHOT = 2
 let literal IORING_CQE_F_BUFFER = 1
 let literal IORING_CQE_F_MORE = 2
 let literal IORING_CQE_BUFFER_SHIFT = 16
-let literal IORING_FILE_INDEX_ALLOC = 4294967295 // ~0u
 let literal SHUT_RDWR = 2
 
-// ---- Multi-ring & arena sizing (6 rings x 65k = 393k slots > 310k leaderboard #1, 12 MiB RX + 4 MiB TX) ----
+// ---- Multi-ring & arena sizing (6 rings x 65k = 393k slots > 310k leaderboard #1, 12 MiB RX + 8 MiB TX) ----
 
 let literal MAX_RINGS = 6
 let literal SLOTS_PER_RING = 65536
@@ -69,6 +45,7 @@ let literal TX_MIN_ROOM = 73728                 // >= max /feed response (20 * w
 
 let literal LISTENER_COUNT = 8
 let literal RING_MARGIN = 1024
+let literal CQE_BATCH_CAP = 256
 
 let packUserData (ringIdx: int) (slot: int) (op: UringOpKind) (gen: int) (slabId: int) : int =
     (slot &&& 65535)
@@ -87,42 +64,27 @@ let decodeUserData (ud: int) : UringUserData =
     }
 
 type RingPool = {
-    RingFd: int array
-    SqHeadPtr: int array
-    SqTailPtr: int array
-    SqFlagsPtr: int array
-    SqMask: int array
-    SqEntries: int array
-    SqesPtr: int array
-    SqTailLocal: int array
-    SqPending: int array
-    CqHeadPtr: int array
-    CqTailPtr: int array
-    CqMask: int array
-    CqesPtr: int array
-    BrPtr: int array
-    BrTailLocal: int array
-    BrPublished: int array
+    Rings: Option<CHandle<IoUringHandle>> array
+    BufRings: Option<CHandle<IoUringBufRing>> array
+    BrPending: int array
     LiveConns: int array
     AcceptArmedMask: int array
     FilesPerRing: int
-    RxPoolBase: int
     Listeners: int array
-    ExtArgBuf: int array
-    ExtArgAddr: int
+    WaitTsBuf: int array
+    CqeBatch: Option<CHandle<IoUringCqe>> array
+    CqeWords: int array
     mutable ActiveRings: int
     mutable AcceptRing: int
 }
 
 type TxArenaState = {
-    BaseAddr: int
     SlabCursor: int array
     SlabRef: int array
     mutable ActiveSlab: int
 }
 
-let createTxArenaState (txArenaBase: int) : TxArenaState = {
-    BaseAddr = txArenaBase
+let createTxArenaState () : TxArenaState = {
     SlabCursor = Array.zeroCreate TX_SLAB_COUNT
     SlabRef = Array.zeroCreate TX_SLAB_COUNT
     ActiveSlab = 0
@@ -174,290 +136,184 @@ let txArenaUnref (arena: TxArenaState) (slabId: int) : unit =
             if r = 1 && slabId <> arena.ActiveSlab then
                 arena.SlabCursor.[slabId] <- 0
 
-// ---- Raw io_uring syscalls ----
-
-let sysIoUringSetup (entries: int) (paramsAddr: int) : int =
-    syscall6 SYS_IO_URING_SETUP entries paramsAddr 0 0 0 0
-
-let sysIoUringEnter (fd: int) (toSubmit: int) (minComplete: int) (flags: int) (argPtr: int) (argSz: int) : int =
-    syscall6 SYS_IO_URING_ENTER fd toSubmit minComplete flags argPtr argSz
-
-let sysIoUringRegister (fd: int) (opcode: int) (argPtr: int) (nrArgs: int) : int =
-    syscall6 SYS_IO_URING_REGISTER fd opcode argPtr nrArgs 0 0
-
-let createRingPool (filesPerRing: int) (rxPoolBase: int) (listeners: int array) : RingPool =
-    let extBuf : int array = Array.zeroCreate 8
-    let extAddr = i64Addr extBuf
-    storeI64 (extAddr + 32) 0
-    storeI64 (extAddr + 40) 1000000
-    storeI64 extAddr 0
-    storeU32 (extAddr + 8) 0
-    storeU32 (extAddr + 12) 0
-    storeI64 (extAddr + 16) (extAddr + 32)
-    let rfd = mutable [ for _ in 0 .. MAX_RINGS - 1 -> -1 ]
+let createRingPool (filesPerRing: int) (listeners: int array) : RingPool =
+    let waitTs : int array = Array.zeroCreate 2
+    waitTs.[0] <- 0
+    waitTs.[1] <- 1000000
     {
-        RingFd = rfd
-        SqHeadPtr = Array.zeroCreate MAX_RINGS
-        SqTailPtr = Array.zeroCreate MAX_RINGS
-        SqFlagsPtr = Array.zeroCreate MAX_RINGS
-        SqMask = Array.zeroCreate MAX_RINGS
-        SqEntries = Array.zeroCreate MAX_RINGS
-        SqesPtr = Array.zeroCreate MAX_RINGS
-        SqTailLocal = Array.zeroCreate MAX_RINGS
-        SqPending = Array.zeroCreate MAX_RINGS
-        CqHeadPtr = Array.zeroCreate MAX_RINGS
-        CqTailPtr = Array.zeroCreate MAX_RINGS
-        CqMask = Array.zeroCreate MAX_RINGS
-        CqesPtr = Array.zeroCreate MAX_RINGS
-        BrPtr = Array.zeroCreate MAX_RINGS
-        BrTailLocal = Array.zeroCreate MAX_RINGS
-        BrPublished = Array.zeroCreate MAX_RINGS
+        Rings = Array.zeroCreate MAX_RINGS
+        BufRings = Array.zeroCreate MAX_RINGS
+        BrPending = Array.zeroCreate MAX_RINGS
         LiveConns = Array.zeroCreate MAX_RINGS
         AcceptArmedMask = Array.zeroCreate MAX_RINGS
         FilesPerRing = filesPerRing
-        RxPoolBase = rxPoolBase
         Listeners = listeners
-        ExtArgBuf = extBuf
-        ExtArgAddr = extAddr
+        WaitTsBuf = waitTs
+        CqeBatch = Array.zeroCreate CQE_BATCH_CAP
+        CqeWords = Array.zeroCreate 2
         ActiveRings = 0
         AcceptRing = 0
     }
 
-let cleanupRingMaps (sqPtr: int) (sqMapSz: int) (cqPtr: int) (cqRingSz: int) (singleMmap: bool) (sqesPtr: int) (sqesSz: int) (fd: int) : unit =
-    if sqesPtr >= 0 then
-        let _ = sysMunmap sqesPtr sqesSz
-        ()
-    if cqPtr >= 0 && not singleMmap then
-        let _ = sysMunmap cqPtr cqRingSz
-        ()
-    if sqPtr >= 0 then
-        let _ = sysMunmap sqPtr sqMapSz
-        ()
-    let _ = c_close fd
-    ()
+let zeroBytes (b: int array) : unit =
+    let n = b.Length
+    let mutable i = 0
+    while i < n do
+        invariant (0 <= i && i <= n)
+        decreases (n - i)
+        b.[i] <- 0
+        i <- i + 1
 
-let initRing (rp: RingPool) (r: int) : bool =
+let initRing (rp: RingPool) (r: int) (rxPool: int array) : bool =
     if r < 0 || r >= MAX_RINGS then false
     else
-        let params : int array = Array.zeroCreate 16
-        let pAddr = i64Addr params
-        memsetRaw pAddr 0 128
-        storeU32 (pAddr + 4) CQ_ENTRIES
-        let baseFlags = IORING_SETUP_CQSIZE ||| IORING_SETUP_CLAMP ||| IORING_SETUP_SUBMIT_ALL ||| IORING_SETUP_SINGLE_ISSUER
-        storeU32 (pAddr + 8) (baseFlags ||| IORING_SETUP_DEFER_TASKRUN)
-        let mutable fd = sysIoUringSetup SQ_ENTRIES pAddr
-        if fd = -EINVAL then
-            memsetRaw pAddr 0 128
-            storeU32 (pAddr + 4) CQ_ENTRIES
-            storeU32 (pAddr + 8) (baseFlags ||| IORING_SETUP_COOP_TASKRUN)
-            fd <- sysIoUringSetup SQ_ENTRIES pAddr
-        if fd < 0 then false
-        else
-            let sqEnt = loadU32 pAddr
-            let cqEnt = loadU32 (pAddr + 4)
-            let feats = loadU32 (pAddr + 20)
-            let sqOffHead = loadU32 (pAddr + 40)
-            let sqOffTail = loadU32 (pAddr + 44)
-            let sqOffMask = loadU32 (pAddr + 48)
-            let sqOffFlags = loadU32 (pAddr + 56)
-            let sqOffArray = loadU32 (pAddr + 64)
-            let cqOffHead = loadU32 (pAddr + 80)
-            let cqOffTail = loadU32 (pAddr + 84)
-            let cqOffMask = loadU32 (pAddr + 88)
-            let cqOffCqes = loadU32 (pAddr + 100)
-            let sqRingSz = sqOffArray + sqEnt * 4
-            let cqRingSz = cqOffCqes + cqEnt * 16
-            let singleMmap = (feats &&& IORING_FEAT_SINGLE_MMAP) <> 0
-            let sqMapSz = if singleMmap && cqRingSz > sqRingSz then cqRingSz else sqRingSz
-            let sqesSz = sqEnt * 64
-            let sqPtr = sysMmap 0 sqMapSz (PROT_READ ||| PROT_WRITE) (MAP_SHARED ||| MAP_POPULATE) fd IORING_OFF_SQ_RING
-            let cqPtr =
-                if sqPtr < 0 then -1
-                elif singleMmap then sqPtr
-                else sysMmap 0 cqRingSz (PROT_READ ||| PROT_WRITE) (MAP_SHARED ||| MAP_POPULATE) fd IORING_OFF_CQ_RING
-            let sqesPtr =
-                if cqPtr < 0 then -1
-                else sysMmap 0 sqesSz (PROT_READ ||| PROT_WRITE) (MAP_SHARED ||| MAP_POPULATE) fd IORING_OFF_SQES
-            if sqPtr < 0 || cqPtr < 0 || sqesPtr < 0 then
-                cleanupRingMaps sqPtr sqMapSz cqPtr cqRingSz singleMmap sqesPtr sqesSz fd
-                false
+        match c_calloc_ring 1 256 with
+        | None -> false
+        | Some ring ->
+            let paramsBuf : int array = Array.zeroCreate 128
+            let baseFlags = IORING_SETUP_CQSIZE ||| IORING_SETUP_CLAMP ||| IORING_SETUP_SUBMIT_ALL ||| IORING_SETUP_SINGLE_ISSUER
+            writeU32LE paramsBuf 4 CQ_ENTRIES
+            writeU32LE paramsBuf 8 (baseFlags ||| IORING_SETUP_DEFER_TASKRUN)
+            let mutable rc = io_uring_queue_init_params SQ_ENTRIES ring (View.ofArray paramsBuf)
+            if rc = -EINVAL then
+                zeroBytes paramsBuf
+                writeU32LE paramsBuf 4 CQ_ENTRIES
+                writeU32LE paramsBuf 8 (baseFlags ||| IORING_SETUP_COOP_TASKRUN)
+                rc <- io_uring_queue_init_params SQ_ENTRIES ring (View.ofArray paramsBuf)
+            if rc < 0 then false
             else
-                let sqArrBase = sqPtr + sqOffArray
-                if sqEnt > 0 then
-                    for i in 0 .. sqEnt - 1 do
-                        storeU32 (sqArrBase + i * 4) i
-                let rsrc : int array = Array.zeroCreate 4
-                let rAddr = i64Addr rsrc
-                memsetRaw rAddr 0 32
-                storeU32 rAddr rp.FilesPerRing
-                storeU32 (rAddr + 4) IORING_RSRC_REGISTER_SPARSE
-                let rrc = sysIoUringRegister fd IORING_REGISTER_FILES2 rAddr 32
+                let rrc = io_uring_register_files_sparse ring rp.FilesPerRing
                 if rrc < 0 then
-                    cleanupRingMaps sqPtr sqMapSz cqPtr cqRingSz singleMmap sqesPtr sqesSz fd
+                    io_uring_queue_exit ring
                     false
                 else
-                    let brBytes = PBUF_COUNT * 16
-                    let brPtr = sysMmap 0 brBytes (PROT_READ ||| PROT_WRITE) (MAP_PRIVATE ||| MAP_ANONYMOUS ||| MAP_POPULATE) (-1) 0
-                    if brPtr < 0 then
-                        cleanupRingMaps sqPtr sqMapSz cqPtr cqRingSz singleMmap sqesPtr sqesSz fd
+                    let mutable brErr = 0
+                    match io_uring_setup_buf_ring ring PBUF_COUNT PBUF_BGID 0 &brErr with
+                    | None ->
+                        io_uring_queue_exit ring
                         false
-                    else
-                        let breg : int array = Array.zeroCreate 6
-                        let bAddr = i64Addr breg
-                        memsetRaw bAddr 0 48
-                        storeI64 bAddr brPtr
-                        storeU32 (bAddr + 8) PBUF_COUNT
-                        storeU16 (bAddr + 12) PBUF_BGID
-                        storeU16 (bAddr + 14) 0
-                        let mutable prc = sysIoUringRegister fd IORING_REGISTER_PBUF_RING bAddr 1
-                        if prc = -EINVAL then
-                            storeI64 (bAddr + 16) 1
-                            prc <- sysIoUringRegister fd IORING_REGISTER_PBUF_RING bAddr 1
-                        if prc < 0 then
-                            let _ = sysMunmap brPtr brBytes
-                            cleanupRingMaps sqPtr sqMapSz cqPtr cqRingSz singleMmap sqesPtr sqesSz fd
-                            false
-                        else
-                            let ringRxBase = rp.RxPoolBase + r * PBUF_COUNT * PBUF_SIZE
-                            for b in 0 .. PBUF_COUNT - 1 do
-                                let ent = brPtr + b * 16
-                                storeI64 ent (ringRxBase + b * PBUF_SIZE)
-                                storeU32 (ent + 8) PBUF_SIZE
-                                storeU16 (ent + 12) b
-                            storeRelU16 (brPtr + 14) PBUF_COUNT
-                            rp.RingFd.[r] <- fd
-                            rp.SqHeadPtr.[r] <- sqPtr + sqOffHead
-                            rp.SqTailPtr.[r] <- sqPtr + sqOffTail
-                            rp.SqFlagsPtr.[r] <- sqPtr + sqOffFlags
-                            rp.SqMask.[r] <- loadU32 (sqPtr + sqOffMask)
-                            rp.SqEntries.[r] <- sqEnt
-                            rp.SqesPtr.[r] <- sqesPtr
-                            rp.SqTailLocal.[r] <- loadU32 (sqPtr + sqOffTail)
-                            rp.SqPending.[r] <- 0
-                            rp.CqHeadPtr.[r] <- cqPtr + cqOffHead
-                            rp.CqTailPtr.[r] <- cqPtr + cqOffTail
-                            rp.CqMask.[r] <- loadU32 (cqPtr + cqOffMask)
-                            rp.CqesPtr.[r] <- cqPtr + cqOffCqes
-                            rp.BrPtr.[r] <- brPtr
-                            rp.BrTailLocal.[r] <- PBUF_COUNT
-                            rp.BrPublished.[r] <- PBUF_COUNT
-                            rp.LiveConns.[r] <- 0
-                            rp.AcceptArmedMask.[r] <- 0
-                            true
-
-let recyclePbuf (rp: RingPool) (r: int) (bid: int) : unit =
-    let brPtr = rp.BrPtr.[r]
-    let tail = rp.BrTailLocal.[r]
-    let ent = brPtr + (tail &&& PBUF_MASK) * 16
-    let bufAddrVal = rp.RxPoolBase + (r * PBUF_COUNT + bid) * PBUF_SIZE
-    storeI64 ent bufAddrVal
-    storeU32 (ent + 8) PBUF_SIZE
-    storeU16 (ent + 12) bid
-    rp.BrTailLocal.[r] <- (tail + 1) &&& 65535
+                    | Some br ->
+                        let rxView = View.ofArray rxPool
+                        let ringRxOff = r * PBUF_COUNT * PBUF_SIZE
+                        for b in 0 .. PBUF_COUNT - 1 do
+                            let off = ringRxOff + b * PBUF_SIZE
+                            let slice = View.slice off (off + PBUF_SIZE - 1) rxView
+                            io_uring_buf_ring_add br slice PBUF_SIZE b PBUF_MASK b
+                        io_uring_buf_ring_advance br PBUF_COUNT
+                        rp.Rings.[r] <- Some ring
+                        rp.BufRings.[r] <- Some br
+                        rp.BrPending.[r] <- 0
+                        rp.LiveConns.[r] <- 0
+                        rp.AcceptArmedMask.[r] <- 0
+                        true
 
 let publishPbufTail (rp: RingPool) (r: int) : unit =
-    if rp.BrTailLocal.[r] <> rp.BrPublished.[r] then
-        storeRelU16 (rp.BrPtr.[r] + 14) rp.BrTailLocal.[r]
-        rp.BrPublished.[r] <- rp.BrTailLocal.[r]
+    let pend = rp.BrPending.[r]
+    if pend > 0 then
+        match rp.BufRings.[r] with
+        | Some br ->
+            io_uring_buf_ring_advance br pend
+            rp.BrPending.[r] <- 0
+        | None -> ()
+
+let recyclePbuf (rp: RingPool) (r: int) (bid: int) (rxPool: int array) : unit =
+    match rp.BufRings.[r] with
+    | Some br ->
+        let pend = rp.BrPending.[r]
+        let off = (r * PBUF_COUNT + bid) * PBUF_SIZE
+        let slice = View.slice off (off + PBUF_SIZE - 1) (View.ofArray rxPool)
+        io_uring_buf_ring_add br slice PBUF_SIZE bid PBUF_MASK pend
+        rp.BrPending.[r] <- pend + 1
+    | None -> ()
 
 let flushRingGetEvents (rp: RingPool) (r: int) : unit =
     publishPbufTail rp r
-    let pend = rp.SqPending.[r]
-    let taskrun = (loadAcqU32 rp.SqFlagsPtr.[r] &&& IORING_SQ_TASKRUN) <> 0
-    if pend > 0 || taskrun then
-        if pend > 0 then
-            storeRelU32 rp.SqTailPtr.[r] rp.SqTailLocal.[r]
-        let mutable rem = pend
-        let mutable attempts = 0
-        let mutable running = true
-        while running && attempts < 4 do
-            let rc = sysIoUringEnter rp.RingFd.[r] rem 0 IORING_ENTER_GETEVENTS 0 0
-            if rc = -EINTR then
-                attempts <- attempts + 1
-            elif rc >= 0 then
-                if rc >= rem then
-                    rem <- 0
-                    running <- false
-                else
-                    rem <- rem - rc
-                    attempts <- attempts + 1
-            else
-                running <- false
-        rp.SqPending.[r] <- rem
+    match rp.Rings.[r] with
+    | Some ring ->
+        let _ = io_uring_submit_and_get_events ring
+        ()
+    | None -> ()
 
-let acquireSqe (rp: RingPool) (r: int) : int =
-    if rp.SqPending.[r] >= rp.SqEntries.[r] - 2 then
-        flushRingGetEvents rp r
-    let tail = rp.SqTailLocal.[r]
-    let idx = tail &&& rp.SqMask.[r]
-    let sqe = rp.SqesPtr.[r] + idx * 64
-    memsetRaw sqe 0 64
-    rp.SqTailLocal.[r] <- tail + 1
-    rp.SqPending.[r] <- rp.SqPending.[r] + 1
-    sqe
+let acquireSqe (rp: RingPool) (r: int) : Option<CHandle<IoUringSqe>> =
+    match rp.Rings.[r] with
+    | None -> None
+    | Some ring ->
+        match io_uring_get_sqe ring with
+        | Some s -> Some s
+        | None ->
+            flushRingGetEvents rp r
+            io_uring_get_sqe ring
 
 let prepAcceptMultiDirect (rp: RingPool) (r: int) (lidx: int) : unit =
-    let sqe = acquireSqe rp r
-    storeU8 sqe IORING_OP_ACCEPT
-    storeU16 (sqe + 2) IORING_ACCEPT_MULTISHOT
-    storeU32 (sqe + 4) rp.Listeners.[lidx]
-    storeU32 (sqe + 28) SOCK_NONBLOCK
-    storeI64 (sqe + 32) (packUserData r 0 UringOpKind.Accept 0 lidx)
-    storeU32 (sqe + 44) IORING_FILE_INDEX_ALLOC
-    rp.AcceptArmedMask.[r] <- rp.AcceptArmedMask.[r] ||| (1 <<< lidx)
+    match acquireSqe rp r with
+    | Some sqe ->
+        io_uring_prep_multishot_accept_direct sqe rp.Listeners.[lidx] None None SOCK_NONBLOCK
+        io_uring_sqe_set_data64 sqe (packUserData r 0 UringOpKind.Accept 0 lidx)
+        rp.AcceptArmedMask.[r] <- rp.AcceptArmedMask.[r] ||| (1 <<< lidx)
+    | None -> ()
 
 let prepCancelUserData (rp: RingPool) (r: int) (targetUd: int) : unit =
-    let sqe = acquireSqe rp r
-    storeU8 sqe IORING_OP_ASYNC_CANCEL
-    storeI64 (sqe + 16) targetUd
-    storeI64 (sqe + 32) (packUserData r 0 UringOpKind.Ignore 0 0)
+    match acquireSqe rp r with
+    | Some sqe ->
+        io_uring_prep_cancel64 sqe targetUd 0
+        io_uring_sqe_set_data64 sqe (packUserData r 0 UringOpKind.Ignore 0 0)
+    | None -> ()
 
 let prepRecvMulti (rp: RingPool) (r: int) (slot: int) (gen: int) : unit =
-    let sqe = acquireSqe rp r
-    let w0 = IORING_OP_RECV ||| ((IOSQE_FIXED_FILE ||| IOSQE_BUFFER_SELECT) <<< 8) ||| (IORING_RECV_MULTISHOT <<< 16) ||| ((slot &&& 4294967295) <<< 32)
-    storeI64 sqe w0
-    storeI64 (sqe + 32) (packUserData r slot UringOpKind.RecvMulti gen 0)
-    storeU16 (sqe + 40) PBUF_BGID
+    match acquireSqe rp r with
+    | Some sqe ->
+        io_uring_prep_recv_multishot sqe slot None 0 0
+        // `io_uring_get_sqe` zeros `sqe->buf_group` (`PBUF_BGID = 0`), avoiding LIBURING_2.9 `io_uring_sqe_set_buf_group` for Ubuntu 24.04 liburing 2.5 compatibility.
+        io_uring_sqe_set_flags sqe (IOSQE_FIXED_FILE ||| IOSQE_BUFFER_SELECT)
+        io_uring_sqe_set_data64 sqe (packUserData r slot UringOpKind.RecvMulti gen 0)
+    | None -> ()
 
 let prepRecvSingleDontwait (rp: RingPool) (r: int) (slot: int) (gen: int) : unit =
-    let sqe = acquireSqe rp r
-    let w0 = IORING_OP_RECV ||| ((IOSQE_FIXED_FILE ||| IOSQE_BUFFER_SELECT) <<< 8) ||| ((slot &&& 4294967295) <<< 32)
-    storeI64 sqe w0
-    storeI64 (sqe + 24) (PBUF_SIZE ||| (MSG_DONTWAIT <<< 32))
-    storeI64 (sqe + 32) (packUserData r slot UringOpKind.RecvOnce gen 0)
-    storeU16 (sqe + 40) PBUF_BGID
+    match acquireSqe rp r with
+    | Some sqe ->
+        io_uring_prep_recv sqe slot None PBUF_SIZE MSG_DONTWAIT
+        // `io_uring_get_sqe` zeros `sqe->buf_group` (`PBUF_BGID = 0`), avoiding LIBURING_2.9 `io_uring_sqe_set_buf_group`.
+        io_uring_sqe_set_flags sqe (IOSQE_FIXED_FILE ||| IOSQE_BUFFER_SELECT)
+        io_uring_sqe_set_data64 sqe (packUserData r slot UringOpKind.RecvOnce gen 0)
+    | None -> ()
 
-let prepSendFixed (rp: RingPool) (r: int) (slot: int) (gen: int) (slabId: int) (addr: int) (len: int) : unit =
-    let sqe = acquireSqe rp r
-    let w0 = IORING_OP_SEND ||| (IOSQE_FIXED_FILE <<< 8) ||| ((slot &&& 4294967295) <<< 32)
-    storeI64 sqe w0
-    storeI64 (sqe + 16) addr
-    storeI64 (sqe + 24) ((len &&& 4294967295) ||| (MSG_NOSIGNAL <<< 32))
-    storeI64 (sqe + 32) (packUserData r slot UringOpKind.Send gen slabId)
+let prepSendFixed (rp: RingPool) (r: int) (slot: int) (gen: int) (slabId: int) (txArena: int array) (off: int) (len: int) : unit =
+    if off >= 0 && len >= 0 && off + len <= txArena.Length then
+        match acquireSqe rp r with
+        | Some sqe ->
+            let txView = View.asReadOnly (View.ofArray txArena)
+            let slice = View.slice off (off + len - 1) txView
+            io_uring_prep_send sqe slot slice len MSG_NOSIGNAL
+            io_uring_sqe_set_flags sqe IOSQE_FIXED_FILE
+            io_uring_sqe_set_data64 sqe (packUserData r slot UringOpKind.Send gen slabId)
+        | None -> ()
 
 let prepShutdownCloseDirect (rp: RingPool) (r: int) (slot: int) (gen: int) : unit =
-    if rp.SqPending.[r] >= rp.SqEntries.[r] - 4 then
-        flushRingGetEvents rp r
-    let sqe1 = acquireSqe rp r
-    storeU8 sqe1 IORING_OP_SHUTDOWN
-    storeU8 (sqe1 + 1) (IOSQE_FIXED_FILE ||| IOSQE_IO_HARDLINK)
-    storeU32 (sqe1 + 4) slot
-    storeU32 (sqe1 + 24) SHUT_RDWR
-    storeI64 (sqe1 + 32) (packUserData r slot UringOpKind.Ignore gen 0)
-    let sqe2 = acquireSqe rp r
-    storeU8 sqe2 IORING_OP_CLOSE
-    storeU32 (sqe2 + 4) 0
-    storeI64 (sqe2 + 32) (packUserData r slot UringOpKind.Close gen 0)
-    storeU32 (sqe2 + 44) (slot + 1)
+    match rp.Rings.[r] with
+    | None -> ()
+    | Some ring ->
+        if io_uring_sq_ready ring >= SQ_ENTRIES - 4 then
+            flushRingGetEvents rp r
+        match acquireSqe rp r with
+        | Some sqe1 ->
+            io_uring_prep_shutdown sqe1 slot SHUT_RDWR
+            io_uring_sqe_set_flags sqe1 (IOSQE_FIXED_FILE ||| IOSQE_IO_HARDLINK)
+            io_uring_sqe_set_data64 sqe1 (packUserData r slot UringOpKind.Ignore gen 0)
+        | None -> ()
+        match acquireSqe rp r with
+        | Some sqe2 ->
+            io_uring_prep_close_direct sqe2 slot
+            io_uring_sqe_set_data64 sqe2 (packUserData r slot UringOpKind.Close gen 0)
+        | None -> ()
 
-let refillAccepts (rp: RingPool) : unit =
+let refillAccepts (rp: RingPool) (rxPool: int array) : unit =
     let limit = rp.FilesPerRing - RING_MARGIN
     let mutable ar = rp.AcceptRing
     if rp.LiveConns.[ar] >= limit then
         let mutable nextAr = ar
         if rp.ActiveRings < MAX_RINGS then
             let cand = rp.ActiveRings
-            if initRing rp cand then
+            if initRing rp cand rxPool then
                 rp.ActiveRings <- cand + 1
                 nextAr <- cand
         else
@@ -481,6 +337,24 @@ let refillAccepts (rp: RingPool) : unit =
             if (rp.AcceptArmedMask.[ar] &&& (1 <<< l)) = 0 then
                 prepAcceptMultiDirect rp ar l
 
+let peekRingCqeBatch (rp: RingPool) (r: int) (maxN: int) : int =
+    match rp.Rings.[r] with
+    | None -> 0
+    | Some ring ->
+        let lim = if maxN > CQE_BATCH_CAP then CQE_BATCH_CAP else maxN
+        if lim <= 0 then 0
+        else io_uring_peek_batch_cqe ring rp.CqeBatch lim
+
+let advanceRingCq (rp: RingPool) (r: int) (nr: int) : unit =
+    if nr > 0 then
+        match rp.Rings.[r] with
+        | Some ring -> io_uring_cq_advance ring nr
+        | None -> ()
+
+let loadCqeWords (rp: RingPool) (cqe: CHandle<IoUringCqe>) : unit =
+    let _ = c_copy_cqe rp.CqeWords cqe 16
+    ()
+
 /// Submits all pending SQEs and waits for completions in ONE single `io_uring_enter` syscall
 /// whenever all CQ rings are drained and no immediate retry work remains.
 let submitAndWait (rp: RingPool) (canBlock: bool) : unit =
@@ -497,19 +371,19 @@ let submitAndWait (rp: RingPool) (canBlock: bool) : unit =
             else live0
         let mutable readyCqes = 0
         for k in 0 .. n - 1 do
-            let h = loadU32 rp.CqHeadPtr.[k]
-            let t = loadAcqU32 rp.CqTailPtr.[k]
-            readyCqes <- readyCqes + ((t - h) &&& 4294967295)
+            match rp.Rings.[k] with
+            | Some rk -> readyCqes <- readyCqes + io_uring_cq_ready rk
+            | None -> ()
         if not canBlock || readyCqes >= minComp then
             flushRingGetEvents rp 0
         else
-            let pend0 = rp.SqPending.[0]
-            if pend0 > 0 then
-                storeRelU32 rp.SqTailPtr.[0] rp.SqTailLocal.[0]
-            let _ =
+            match rp.Rings.[0] with
+            | None -> ()
+            | Some ring0 ->
                 if n = 1 && minComp = 1 then
-                    sysIoUringEnter rp.RingFd.[0] pend0 1 IORING_ENTER_GETEVENTS 0 0
+                    let _ = io_uring_submit_and_wait ring0 1
+                    ()
                 else
-                    sysIoUringEnter rp.RingFd.[0] pend0 minComp (IORING_ENTER_GETEVENTS ||| IORING_ENTER_EXT_ARG) rp.ExtArgAddr 24
-            let sqHead = loadAcqU32 rp.SqHeadPtr.[0]
-            rp.SqPending.[0] <- (rp.SqTailLocal.[0] - sqHead) &&& 4294967295
+                    let mutable cqeDummy : Option<CHandle<IoUringCqe>> = None
+                    let _ = io_uring_submit_and_wait_timeout ring0 &cqeDummy minComp rp.WaitTsBuf None
+                    ()
