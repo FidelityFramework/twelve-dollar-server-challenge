@@ -28,15 +28,17 @@ let strToOctetArray (s: string) : int array =
 
 let litFeedOpen : int array = strToOctetArray "{\"posts\":["
 let litPostOpen : int array = strToOctetArray "{\"post\":{\"id\":"
-let litRowId : int array = strToOctetArray "{\"id\":"
-let litRowIdComma : int array = strToOctetArray ",{\"id\":"
 let litBodyKey : int array = strToOctetArray ",\"body\":\""
 let litCreatedKey : int array = strToOctetArray "\",\"created_at\":\""
 let litAuthorKey : int array = strToOctetArray "\",\"author\":\""
-let litLikesKey : int array = strToOctetArray "\",\"like_count\":"
 let litLikesZero : int array = strToOctetArray "\",\"like_count\":0}}"
 let litHttp200Pre : int array = strToOctetArray "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
 let litHttp201Pre : int array = strToOctetArray "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: "
+
+type RowPrefixKind =
+    | FeedFirst = 0
+    | FeedNext = 1
+    | SinglePost = 2
 
 let copyLit (tx: int array) (cap: int) (pos: int) (lit: int array) (len: int) : int =
     let lim = if cap < tx.Length then cap else tx.Length
@@ -80,10 +82,6 @@ type DecodedPostRow = {
     mutable VarintNext: int
 }
 
-let btOvPostBuf : int array = Array.zeroCreate 8192
-let btOvUserBuf : int array = Array.zeroCreate 4096
-let btKeyBuf : int array = Array.zeroCreate 24
-
 type BTreeState = {
     Db: CHandle<Sqlite3Db>
     Btree: Option<CHandle<Sqlite3Btree>>
@@ -98,6 +96,9 @@ type BTreeState = {
     KeysLikes: Option<CHandle<Sqlite3KeyInfo>>
     ProbeLikes: Option<CHandle<Sqlite3UnpackedRecord>>
     Dec: DecodedPostRow
+    OvPostBuf: int array
+    OvUserBuf: int array
+    KeyBuf: int array
     mutable IsOpen: bool
     mutable FeedOpen: bool
     mutable TailOk: bool
@@ -251,16 +252,12 @@ let decodeRecordIntView (v: ReadOnlyView<int>) (st: int) (off: int) : int =
         else -1
     | _ -> -1
 
-let fetchCursorPayloadView (cur: CHandle<Sqlite3BtCursor>) (ovBuf: int array) : ReadOnlyView<int> =
-    let total = sqlite3BtreePayloadSize cur
-    let mutable local = 0
-    let v = sqlite3BtreePayloadFetch cur &local
-    if v.Length > 0 && local >= total && total > 0 && total <= v.Length then
-        View.slice 0 (total - 1) v
-    elif v.Length > 0 && total > 0 && total <= ovBuf.Length && sqlite3BtreePayload cur 0 total (View.ofArray ovBuf) = SQLITE_OK then
+/// Cold overflow path when a SQLite B-tree record spans overflow pages (`local < total`).
+let fetchOverflowPayloadView (cur: CHandle<Sqlite3BtCursor>) (total: int) (ovBuf: int array) : ReadOnlyView<int> =
+    if total > 0 && total <= ovBuf.Length && sqlite3BtreePayload cur 0 total (View.ofArray ovBuf) = SQLITE_OK then
         View.slice 0 (total - 1) (View.asReadOnly (View.ofArray ovBuf))
     else
-        View.slice 0 (-1) v
+        View.slice 0 (-1) (View.asReadOnly (View.ofArray ovBuf))
 
 /// Decodes a `posts` table row `[NULL, user_id, body, created_at]` into `bt.Dec`.
 let decodePostRow (bt: BTreeState) (v: ReadOnlyView<int>) : bool =
@@ -294,7 +291,13 @@ let decodePostRow (bt: BTreeState) (v: ReadOnlyView<int>) : bool =
                 let off2 = hdrSize + l1
                 let off3 = off2 + l2
                 if off3 + l3 <= len then
-                    let uid = decodeRecordIntView v l1 hdrSize
+                    let b0 = v.[hdrSize]
+                    let s0 = if b0 >= 128 then b0 - 256 else b0
+                    let uid =
+                        if l1 = 1 then s0
+                        elif l1 = 2 then (s0 <<< 8) ||| v.[hdrSize + 1]
+                        elif l1 = 3 then (s0 <<< 16) ||| (v.[hdrSize + 1] <<< 8) ||| v.[hdrSize + 2]
+                        else (s0 <<< 24) ||| (v.[hdrSize + 1] <<< 16) ||| (v.[hdrSize + 2] <<< 8) ||| v.[hdrSize + 3]
                     dec.UserId <- uid
                     dec.BodyOff <- off2
                     dec.BodyLen <- l2
@@ -408,10 +411,16 @@ let decodeIndexCol1Int (bt: BTreeState) (v: ReadOnlyView<int>) : int =
                 else decodeRecordIntView v st1 off1
 
 /// Deduplicated fast-path decoder for `likes_post_id_idx` column 0 (`post_id`).
-let decodeLikesKeyFast (bt: BTreeState) (v: ReadOnlyView<int>) (total: int) : int =
-    if v.Length >= 7 && v.Length >= total && v.[0] = 3 then
+let decodeLikesKeyFast (bt: BTreeState) (v: ReadOnlyView<int>) : int =
+    if v.Length >= 7 && v.[0] = 3 then
         let st0 = v.[1]
-        if st0 >= 1 && st0 <= 4 then decodeRecordIntView v st0 3
+        if st0 >= 1 && st0 <= 4 then
+            let b0 = v.[3]
+            let s0 = if b0 >= 128 then b0 - 256 else b0
+            if st0 = 1 then s0
+            elif st0 = 2 then (s0 <<< 8) ||| v.[4]
+            elif st0 = 3 then (s0 <<< 16) ||| (v.[4] <<< 8) ||| v.[5]
+            else (s0 <<< 24) ||| (v.[4] <<< 16) ||| (v.[5] <<< 8) ||| v.[6]
         else decodeIndexCol0Int bt v
     else decodeIndexCol0Int bt v
 
@@ -519,6 +528,9 @@ let initBTreeState (db: CHandle<Sqlite3Db>) (clock: UtcClockState) : BTreeState 
         CurPosts = curPosts; CurUsers = curUsers; CurLikes = curLikes; CurFeed = curFeed
         KeysLikes = keysLikes; ProbeLikes = probeLikes
         Dec = dec
+        OvPostBuf = Array.zeroCreate 8192
+        OvUserBuf = Array.zeroCreate 4096
+        KeyBuf = Array.zeroCreate 24
         IsOpen = false; FeedOpen = false; TailOk = tailOk; OwnsReadTx = false
     }
 
@@ -605,7 +617,7 @@ let seekLikesAtLeast (bt: BTreeState) (key: int) : bool =
         match bt.ProbeLikes with
         | None -> false
         | Some probeLikes ->
-            let kb = btKeyBuf
+            let kb = bt.KeyBuf
             kb.[0] <- 3
             kb.[1] <- 6
             kb.[2] <- 6
@@ -637,7 +649,7 @@ let countLikesSingle (bt: BTreeState) (postId: int) : int =
                 let v = sqlite3BtreePayloadFetch curLikes &local
                 if v.Length <= 0 || total <= 0 then running <- false
                 else
-                    let k = decodeLikesKeyFast bt v total
+                    let k = decodeLikesKeyFast bt v
                     if k = postId then
                         cnt <- cnt + 1
                         if sqlite3BtreeNext curLikes 0 <> SQLITE_OK then
@@ -662,7 +674,7 @@ let countLikesContiguousRange (bt: BTreeState) (lo: int) (hi: int) (n: int) (fee
                     let v = sqlite3BtreePayloadFetch curLikes &local
                     if v.Length <= 0 || total <= 0 then running <- false
                     else
-                        let pid = decodeLikesKeyFast bt v total
+                        let pid = decodeLikesKeyFast bt v
                         if pid < lo || pid > hi then
                             running <- false
                         else
@@ -674,7 +686,7 @@ let countLikesContiguousRange (bt: BTreeState) (lo: int) (hi: int) (n: int) (fee
 
 // ---- Direct B-tree -> TX buffer JSON streaming (SIMD Array.blit, zero raw pointers!) ----
 
-let streamPinnedPostRow (bt: BTreeState) (postId: int) (likes: int) (prefixLit: int array) (prefixLen: int)
+let streamPinnedPostRow (bt: BTreeState) (postId: int) (likes: int) (prefixKind: RowPrefixKind)
                         (tx: int array) (cap: int) (pos: int) : int =
     match bt.CurPosts with
     | None -> -1
@@ -682,7 +694,13 @@ let streamPinnedPostRow (bt: BTreeState) (postId: int) (likes: int) (prefixLit: 
         match bt.CurUsers with
         | None -> -1
         | Some curUsers ->
-            let postView = fetchCursorPayloadView curPosts btOvPostBuf
+            let postTotal = sqlite3BtreePayloadSize curPosts
+            let mutable postLocal = 0
+            let postRaw = sqlite3BtreePayloadFetch curPosts &postLocal
+            let postView =
+                if postLocal = postTotal && postRaw.Length = postTotal && postTotal > 0 then postRaw
+                elif postLocal > postTotal && postTotal > 0 && postTotal <= postRaw.Length then View.slice 0 (postTotal - 1) postRaw
+                else fetchOverflowPayloadView curPosts postTotal bt.OvPostBuf
             if postView.Length <= 0 || not (decodePostRow bt postView) then -1
             else
                 let userId = bt.Dec.UserId
@@ -693,21 +711,30 @@ let streamPinnedPostRow (bt: BTreeState) (postId: int) (likes: int) (prefixLit: 
                 let mutable res = 0
                 if sqlite3BtreeTableMoveto curUsers userId 0 &res <> SQLITE_OK || res <> 0 then -1
                 else
-                    let userView = fetchCursorPayloadView curUsers btOvUserBuf
+                    let userTotal = sqlite3BtreePayloadSize curUsers
+                    let mutable userLocal = 0
+                    let userRaw = sqlite3BtreePayloadFetch curUsers &userLocal
+                    let userView =
+                        if userLocal = userTotal && userRaw.Length = userTotal && userTotal > 0 then userRaw
+                        elif userLocal > userTotal && userTotal > 0 && userTotal <= userRaw.Length then View.slice 0 (userTotal - 1) userRaw
+                        else fetchOverflowPayloadView curUsers userTotal bt.OvUserBuf
                     if userView.Length <= 0 || not (decodeUserRow bt userView) then -1
                     else
                         let authorOff = bt.Dec.AuthorOff
                         let authorLen = bt.Dec.AuthorLen
+                        let prefixLen =
+                            if prefixKind = RowPrefixKind.FeedFirst then 6
+                            elif prefixKind = RowPrefixKind.FeedNext then 7
+                            else 14
                         let lim = if cap < tx.Length then cap else tx.Length
                         if pos < 0 || pos + prefixLen + createdLen + bodyLen + authorLen + 96 > lim then -1
                         else
-                            // Zero-call inline writes for fixed JSON keys (avoids PLT calls at --lto-O0)
-                            if prefixLen = 6 then
+                            if prefixKind = RowPrefixKind.FeedFirst then
                                 tx.[pos] <- int '{'; tx.[pos + 1] <- int '"'; tx.[pos + 2] <- int 'i'; tx.[pos + 3] <- int 'd'; tx.[pos + 4] <- int '"'; tx.[pos + 5] <- int ':'
-                            elif prefixLen = 7 then
+                            elif prefixKind = RowPrefixKind.FeedNext then
                                 tx.[pos] <- int ','; tx.[pos + 1] <- int '{'; tx.[pos + 2] <- int '"'; tx.[pos + 3] <- int 'i'; tx.[pos + 4] <- int 'd'; tx.[pos + 5] <- int '"'; tx.[pos + 6] <- int ':'
                             else
-                                Array.blit prefixLit 0 tx pos prefixLen
+                                Array.blit litPostOpen 0 tx pos 14
                             let p1 = appendInt64 tx lim (pos + prefixLen) postId
                             if p1 < 0 || p1 + 9 > lim then -1
                             else
@@ -762,7 +789,7 @@ let btreeQueryPostIntoTx (bt: BTreeState) (postId: int)
             elif res <> 0 then mkReadTxNotFound ()
             else
                 let likes = countLikesSingle bt postId
-                let pEnd = streamPinnedPostRow bt postId likes litPostOpen 14 tx cap startPos
+                let pEnd = streamPinnedPostRow bt postId likes RowPrefixKind.SinglePost tx cap startPos
                 if pEnd < 0 then mkReadTxError ()
                 else
                     let finalPos = appendByte tx cap pEnd (int '}')
@@ -809,10 +836,8 @@ let btreeQueryFeedIntoTx (bt: BTreeState) (feedIds: int array) (feedLikes: int a
                         let likes =
                             if pid >= lo && pid <= hi && hi - pid < feedLikes.Length then feedLikes.[hi - pid]
                             else countLikesSingle bt pid
-                        let prefLen = if k = 0 then 6 else 7
-                        cur <-
-                            if k = 0 then streamPinnedPostRow bt pid likes litRowId prefLen tx cap cur
-                            else streamPinnedPostRow bt pid likes litRowIdComma prefLen tx cap cur
+                        let prefKind = if k = 0 then RowPrefixKind.FeedFirst else RowPrefixKind.FeedNext
+                        cur <- streamPinnedPostRow bt pid likes prefKind tx cap cur
                         k <- k + 1
                         if cur >= 0 && k < 20 then
                             if sqlite3BtreePrevious curPosts 0 <> SQLITE_OK || sqlite3BtreeEof curPosts <> 0 then
@@ -833,7 +858,13 @@ let btreeQueryFeedIntoTx (bt: BTreeState) (feedIds: int array) (feedLikes: int a
                         if sqlite3BtreeFirst curFeed &res = SQLITE_OK && res = 0 then
                             let mutable walking = true
                             while walking && n < 20 do
-                                let fv = fetchCursorPayloadView curFeed btOvUserBuf
+                                let fTotal = sqlite3BtreePayloadSize curFeed
+                                let mutable fLocal = 0
+                                let fRaw = sqlite3BtreePayloadFetch curFeed &fLocal
+                                let fv =
+                                    if fLocal = fTotal && fRaw.Length = fTotal && fTotal > 0 then fRaw
+                                    elif fLocal > fTotal && fTotal > 0 && fTotal <= fRaw.Length then View.slice 0 (fTotal - 1) fRaw
+                                    else fetchOverflowPayloadView curFeed fTotal bt.OvUserBuf
                                 if fv.Length <= 0 then walking <- false
                                 else
                                     let id = decodeIndexCol1Int bt fv
@@ -862,10 +893,8 @@ let btreeQueryFeedIntoTx (bt: BTreeState) (feedIds: int array) (feedLikes: int a
                                 if sqlite3BtreeTableMoveto curPosts feedIds.[k] 0 &res <> SQLITE_OK || res <> 0 then
                                     cur <- -1
                                 else
-                                    let prefLen = if k = 0 then 6 else 7
-                                    cur <-
-                                        if k = 0 then streamPinnedPostRow bt feedIds.[k] feedLikes.[k] litRowId prefLen tx cap cur
-                                        else streamPinnedPostRow bt feedIds.[k] feedLikes.[k] litRowIdComma prefLen tx cap cur
+                                    let prefKind = if k = 0 then RowPrefixKind.FeedFirst else RowPrefixKind.FeedNext
+                                    cur <- streamPinnedPostRow bt feedIds.[k] feedLikes.[k] prefKind tx cap cur
                                 k <- k + 1
                             if cur < startPos then mkReadTxError ()
                             else
