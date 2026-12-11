@@ -1,0 +1,204 @@
+// Zone A (Pure Clef): Canonical domain enums, register-packed BitPacked return structs,
+// and startup-allocated typed scratch records.
+// Zero PosixHost imports, zero SQLite imports, zero hot-path allocations.
+module ChallengeServer.Domain
+
+// ---- Nominal enums (bare scalar i64 registers, O(1) switch/bitmask/lut dispatch) ----
+
+type HttpMethod =
+    | Unknown = 0
+    | Get = 1
+    | Post = 2
+
+type KeepAliveMode =
+    | Close = 0
+    | Http11Implicit = 1
+    | Http10Explicit = 2
+
+type FrameStatus =
+    | Complete = 0
+    | Incomplete = 1
+    | IncompleteExpect100 = 2
+    | Malformed = 3
+
+type RouteKind =
+    | GetPost = 0
+    | GetFeed = 1
+    | GetHealth = 2
+    | CreatePost = 3
+    | LikePost = 4
+    | BadPostId = 5
+    | NotFound = 6
+
+type AuthOutcome =
+    | Ok = 0
+    | MissingBearer = 1
+    | InvalidOrExpired = 2
+    | InvalidPayload = 3
+
+type PostBodyError =
+    | Valid = 0
+    | MalformedJson = 1
+    | BodyRequired = 2
+    | BodyTooLong = 3
+
+type DbHealthStatus =
+    | Healthy = 0
+    | Degraded = 1
+
+type DbReadStatus =
+    | Found = 0
+    | NotFound = 1
+    | Error = 2
+
+type LikeOutcome =
+    | Created = 0
+    | AlreadyLiked = 1
+    | PostNotFound = 2
+    | Error = 3
+
+type JsonParseState =
+    | ExpectValue = 0
+    | AfterValue = 1
+    | AfterObjOpen = 2
+    | ExpectKey = 3
+    | AfterArrOpen = 4
+
+type DispatchResult =
+    | SentImmediate = 0
+    | QueuedWrite = 1
+    | Fatal = 2
+
+type ConnFlags : flags =
+    | None = 0
+    | Closing = 1
+    | ExpectSent = 2
+    | RecvArmed = 4
+    | EnobufsQueued = 8
+    | Dead = 16
+    | WritePending = 32
+
+// ---- Register-packed value structs (<= 64 bits total, single i64 register return, zero alloc!) ----
+
+/// Wire-ready response span inside a TX buffer/arena (42 bits packed into 1 i64 register).
+type RespSpan : struct(layout = BitPacked) = {
+    Off: int
+    Len: int
+    Ok: bool
+}
+    invariant (0 <= Off && Off <= 16777215 && 0 <= Len && Len <= 131071)
+
+/// Zero-copy or decoded trimmed UTF-8 string slice descriptor (57 bits packed into 1 i64 register).
+/// Off covers full 16 MiB rxPool (0..16777215).
+type TrimmedSlice : struct(layout = BitPacked) = {
+    Off: int
+    Len: int
+    Cps: int
+    ZeroCopy: bool
+}
+    invariant (0 <= Off && Off <= 16777215 && 0 <= Len && Len <= 65535 && 0 <= Cps && Cps <= 65535)
+
+/// Single-pass JWT payload field index bundle (40 bits packed into 1 i64 register; 0 = absent, idx+1 = present).
+type JwtFieldIdx : struct(layout = BitPacked) = {
+    ExpPlus1: int
+    SubPlus1: int
+    NamePlus1: int
+    Ok: bool
+}
+    invariant (0 <= ExpPlus1 && ExpPlus1 <= 8191 && 0 <= SubPlus1 && SubPlus1 <= 8191 && 0 <= NamePlus1 && NamePlus1 <= 8191)
+
+// ---- Startup-allocated typed scratch records (mutable fields, zero hot-path allocation) ----
+
+/// Stage 1 output: framed HTTP/1.1 request slice boundaries and route metadata.
+type RequestFrame = {
+    mutable Method: HttpMethod
+    mutable Keep: KeepAliveMode
+    mutable Route: RouteKind
+    mutable PathOff: int
+    mutable PathEnd: int
+    mutable AuthOff: int
+    mutable AuthEnd: int
+    mutable BodyOff: int
+    mutable BodyLen: int
+    mutable Consumed: int
+    mutable PostId: int
+}
+
+/// Stage 2 output: verified JWT claims (freshly verified on every authenticated request, Rule 5).
+type AuthClaims = {
+    mutable UserId: int
+    mutable NameOff: int
+    mutable NameLen: int
+    mutable NameZeroCopy: bool
+}
+
+/// JSON string decode output record (startup-allocated, replaces double-overloaded keyMeta arrays).
+type DecodedStrMeta = {
+    mutable NextIdx: int
+    mutable ByteLen: int
+    mutable Codepoints: int
+    mutable ZeroCopy: bool
+    mutable SliceOff: int
+    mutable BodyErr: PostBodyError
+}
+
+/// Separate named tables for SHA-256 / HMAC / base64url (all i64 word arrays, startup-allocated).
+type CryptoTables = {
+    K: int array        // 64 SHA-256 round constants
+    W: int array        // 64 SHA-256 message schedule words
+    H: int array        // 8 active SHA-256 state words
+    IpadMid: int array  // 8 precomputed HMAC ipad midstate words
+    OpadMid: int array  // 8 precomputed HMAC opad midstate words
+    B64Lut: int array   // 256-entry O(1) base64url decode table (-1 invalid, 0..63 value)
+}
+
+/// Monotonic UTC ISO-8601 clock state (startup-allocated, replaces 1-element LastTsMs array).
+type UtcClockState = {
+    mutable LastMs: int
+}
+
+let createRequestFrame () : RequestFrame = {
+    Method = HttpMethod.Unknown
+    Keep = KeepAliveMode.Close
+    Route = RouteKind.NotFound
+    PathOff = 0
+    PathEnd = 0
+    AuthOff = -1
+    AuthEnd = -1
+    BodyOff = 0
+    BodyLen = 0
+    Consumed = 0
+    PostId = 0
+}
+
+let createAuthClaims () : AuthClaims = {
+    UserId = 0
+    NameOff = 0
+    NameLen = 0
+    NameZeroCopy = false
+}
+
+let createDecodedStrMeta () : DecodedStrMeta = {
+    NextIdx = 0
+    ByteLen = 0
+    Codepoints = 0
+    ZeroCopy = false
+    SliceOff = 0
+    BodyErr = PostBodyError.Valid
+}
+
+let createUtcClockState () : UtcClockState = {
+    LastMs = 0
+}
+
+let emptyRespSpan () : RespSpan = {
+    Off = 0
+    Len = 0
+    Ok = false
+}
+
+let okRespSpan (off: int) (len: int) : RespSpan =
+    if off >= 0 && off <= 16777215 && len >= 0 && len <= 131071 then
+        { Off = off; Len = len; Ok = true }
+    else
+        { Off = 0; Len = 0; Ok = false }

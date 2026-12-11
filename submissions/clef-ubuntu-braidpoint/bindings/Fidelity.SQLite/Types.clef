@@ -1,0 +1,64 @@
+// Generated from Farscape SQLite3 LP64 ABI specification (sqlite3.h 3.54.x)
+// Pure-NTU Clef surface: zero .NET, zero quotations, static archive linking.
+module Fidelity.SQLite.Types
+
+// Result codes
+let literal SQLITE_OK = 0
+let literal SQLITE_ERROR = 1
+let literal SQLITE_INTERNAL = 2
+let literal SQLITE_PERM = 3
+let literal SQLITE_ABORT = 4
+let literal SQLITE_BUSY = 5
+let literal SQLITE_LOCKED = 6
+let literal SQLITE_NOMEM = 7
+let literal SQLITE_READONLY = 8
+let literal SQLITE_INTERRUPT = 9
+let literal SQLITE_IOERR = 10
+let literal SQLITE_CORRUPT = 11
+let literal SQLITE_NOTFOUND = 12
+let literal SQLITE_FULL = 13
+let literal SQLITE_CANTOPEN = 14
+let literal SQLITE_PROTOCOL = 15
+let literal SQLITE_EMPTY = 16
+let literal SQLITE_SCHEMA = 17
+let literal SQLITE_TOOBIG = 18
+let literal SQLITE_CONSTRAINT = 19
+let literal SQLITE_MISMATCH = 20
+let literal SQLITE_MISUSE = 21
+let literal SQLITE_NOLFS = 22
+let literal SQLITE_AUTH = 23
+let literal SQLITE_FORMAT = 24
+let literal SQLITE_RANGE = 25
+let literal SQLITE_NOTADB = 26
+let literal SQLITE_NOTICE = 27
+let literal SQLITE_WARNING = 28
+let literal SQLITE_ROW = 100
+let literal SQLITE_DONE = 101
+
+// Open flags
+let literal SQLITE_OPEN_READONLY = 1
+let literal SQLITE_OPEN_READWRITE = 2
+let literal SQLITE_OPEN_CREATE = 4
+let literal SQLITE_OPEN_URI = 64
+let literal SQLITE_OPEN_MEMORY = 128
+let literal SQLITE_OPEN_NOFOLLOW = 16777216
+let literal SQLITE_OPEN_NOMUTEX = 32768
+let literal SQLITE_OPEN_FULLMUTEX = 65536
+let literal SQLITE_OPEN_SHAREDCACHE = 131072
+let literal SQLITE_OPEN_PRIVATECACHE = 262144
+
+// Prepare flags
+let literal SQLITE_PREPARE_PERSISTENT = 1
+let literal SQLITE_PREPARE_NORMALIZE = 2
+let literal SQLITE_PREPARE_NO_VTAB = 4
+
+// Column fundamental datatypes
+let literal SQLITE_INTEGER = 1
+let literal SQLITE_FLOAT = 2
+let literal SQLITE_TEXT = 3
+let literal SQLITE_BLOB = 4
+let literal SQLITE_NULL = 5
+
+// Destructor sentinels for sqlite3_bind_text / sqlite3_bind_blob
+let literal SQLITE_STATIC = 0
+let literal SQLITE_TRANSIENT = -1

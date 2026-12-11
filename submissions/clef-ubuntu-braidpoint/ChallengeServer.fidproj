@@ -1,35 +1,28 @@
 [package]
 name = "ChallengeServer"
-version = "0.1.0"
-description = "Ubuntu 24.04 x86_64 Clef HTTP + SQLite server for the Twelve-Dollar Server Challenge"
+version = "0.3.0"
 
 [compilation]
-target = "cpu"
-
-[build]
-output = "bin/server"
-sources = [
-    "src/Crypto.clef",
-    "src/Env.clef",
-    "src/Database.clef",
-    "src/Http.clef",
-    "src/Main.clef",
-]
+target = "executable"
 
 [platform]
-loading = "Fidelity.SQLite.Loading.sqliteProcessLink"
-description = "Fidelity.Platform.Linux_x86_64.Description.description"
-runtime_model = "libc"
-os = "linux"
-arch = "x86_64"
+word_size = 64
 
 [dependencies]
-"Fidelity.Platform" = { path = "../../../Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj" }
-"Fidelity.Libc" = { path = "../../../Fidelity.Platform/Environments/Linux/x86_64/Fidelity.Libc.fidproj" }
-"Fidelity.SQLite" = { path = "../../../Fidelity.SQLite/Fidelity.SQLite.fidproj" }
-"Fidelity.Data.JSON" = { path = "../../../Fidelity.Data/src/Fidelity.Data.JSON/Fidelity.Data.JSON.fidproj" }
-BAREWire = { path = "../../../BAREWire/src/BAREWire.BindingMetadata.fidproj" }
+Fidelity.SQLite = { path = "bindings/Fidelity.SQLite/Fidelity.SQLite.fidproj" }
 
-[link]
-libraries = ["sqlite3"]
-archives = { sqlite3 = "build/sqlite/libsqlite3_challenge.a" }
+[build]
+output_kind = "executable"
+sources = [
+    "src/Domain.clef",
+    "src/UtcClock.clef",
+    "src/Crypto.clef",
+    "src/Json.clef",
+    "src/Http.clef",
+    "src/PosixHost.clef",
+    "src/Checkpointer.clef",
+    "src/BTree.clef",
+    "src/Database.clef",
+    "src/IoUring.clef",
+    "src/Main.clef"
+]

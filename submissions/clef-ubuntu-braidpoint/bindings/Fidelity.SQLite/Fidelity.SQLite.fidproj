@@ -1,0 +1,11 @@
+[package]
+name = "Fidelity.SQLite"
+version = "0.2.0"
+
+[build]
+output_kind = "library"
+sources = [
+    "Types.clef",
+    "Connection.clef",
+    "Statement.clef"
+]

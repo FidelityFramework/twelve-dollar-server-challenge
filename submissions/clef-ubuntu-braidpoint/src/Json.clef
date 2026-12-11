@@ -1,0 +1,774 @@
+// Zone A (Pure Clef): Auto-SIMD RFC 8259 JSON validator, single-pass object member extractor,
+// zero-copy escape-free string decoder, and 2-digit reciprocal JSON serializer.
+// STRICT ZONE A: Zero PosixHost imports, zero SQLite imports, zero raw pointers, zero allocations.
+module ChallengeServer.Json
+
+open ChallengeServer.Domain
+
+let literal MAX_DEPTH = 64
+
+let isHexDigit (b: int) : bool =
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+
+let hexVal (b: int) : int =
+    if b >= 48 && b <= 57 then b - 48
+    elif b >= 65 && b <= 70 then b - 55
+    elif b >= 97 && b <= 102 then b - 87
+    else -1
+
+let hexDigitChar (n: int) : int =
+    let d = n &&& 15
+    if d < 10 then 48 + d else 87 + d
+
+// ---- Auto-vectorized 32-byte SIMD byte-scan kernels (Clef anTryClassifyByteScanLoop) ----
+
+let skipWhitespace (buf: int array) (idx: int) (limit: int) : int =
+    if idx < 0 || idx >= limit || limit > buf.Length then idx
+    else
+        let mutable i = idx
+        while i < limit && (buf.[i] = 32 || buf.[i] = 9 || buf.[i] = 10 || buf.[i] = 13) do
+            invariant (idx <= i && i <= limit)
+            decreases (limit - i)
+            i <- i + 1
+        i
+
+let skipDigits (buf: int array) (idx: int) (limit: int) : int =
+    if idx < 0 || idx >= limit || limit > buf.Length then idx
+    else
+        let mutable i = idx
+        while i < limit && buf.[i] >= 48 && buf.[i] <= 57 do
+            invariant (idx <= i && i <= limit)
+            decreases (limit - i)
+            i <- i + 1
+        i
+
+/// Advances over JSON-safe bytes (>= 0x20, not '"', not '\') at 32 bytes/iter (AVX-512VL/BW).
+let scanJsonSafe (buf: int array) (idx: int) (limit: int) : int =
+    if idx < 0 || idx >= limit || limit > buf.Length then idx
+    else
+        let mutable i = idx
+        while i < limit && buf.[i] >= 32 && buf.[i] <> 34 && buf.[i] <> 92 do
+            invariant (idx <= i && i <= limit)
+            decreases (limit - i)
+            i <- i + 1
+        i
+
+/// Advances over ASCII JSON-safe bytes (0x20..0x7F, not '"', not '\') at 32 bytes/iter.
+let scanJsonAsciiSafe (buf: int array) (idx: int) (limit: int) : int =
+    if idx < 0 || idx >= limit || limit > buf.Length then idx
+    else
+        let mutable i = idx
+        while i < limit && buf.[i] >= 32 && buf.[i] < 128 && buf.[i] <> 34 && buf.[i] <> 92 do
+            invariant (idx <= i && i <= limit)
+            decreases (limit - i)
+            i <- i + 1
+        i
+
+/// Advances over ASCII bytes (< 128) at 32 bytes/iter.
+let scanAscii (buf: int array) (idx: int) (limit: int) : int =
+    if idx < 0 || idx >= limit || limit > buf.Length then idx
+    else
+        let mutable i = idx
+        while i < limit && buf.[i] < 128 do
+            invariant (idx <= i && i <= limit)
+            decreases (limit - i)
+            i <- i + 1
+        i
+
+let isSimpleJsonEscape (e: int) : bool =
+    match e with
+    | 34 | 92 | 47 | 98 | 102 | 110 | 114 | 116 -> true
+    | _ -> false
+
+let decodeSimpleJsonEscape (e: int) : int =
+    match e with
+    | 34 -> 34
+    | 92 -> 92
+    | 47 -> 47
+    | 98 -> 8
+    | 102 -> 12
+    | 110 -> 10
+    | 114 -> 13
+    | 116 -> 9
+    | _ -> -1
+
+let bytesEqualLiteral (buf: int array) (off: int) (n: int) (lit: string) : bool =
+    if off < 0 || n < 0 || off + n > buf.Length || n <> lit.Length then false
+    else
+        let mutable i = 0
+        let mutable eq = true
+        while i < n && eq do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            if buf.[off + i] <> ((int lit.[i]) &&& 255) then eq <- false
+            i <- i + 1
+        eq
+
+/// Validates a JSON string starting at `buf.[idx] == '"'` using 32-byte auto-SIMD fast runs.
+/// Returns index right after closing '"', or -1.
+let skipJsonString (buf: int array) (idx: int) (limit: int) : int =
+    if idx < 0 || idx >= limit || limit > buf.Length || buf.[idx] <> 34 then -1
+    else
+        let mutable i = idx + 1
+        let mutable result = -1
+        let mutable stopped = false
+        while i < limit && not stopped do
+            i <- scanJsonSafe buf i limit
+            if i >= limit then
+                stopped <- true
+            else
+                let b = buf.[i]
+                if b = 34 then
+                    result <- i + 1
+                    stopped <- true
+                elif b = 92 then
+                    if i + 1 >= limit then
+                        stopped <- true
+                    else
+                        let e = buf.[i + 1]
+                        if isSimpleJsonEscape e then
+                            i <- i + 2
+                        elif e = 117 then
+                            if i + 5 < limit
+                               && isHexDigit buf.[i + 2]
+                               && isHexDigit buf.[i + 3]
+                               && isHexDigit buf.[i + 4]
+                               && isHexDigit buf.[i + 5] then
+                                i <- i + 6
+                            else
+                                stopped <- true
+                        else
+                            stopped <- true
+                else
+                    stopped <- true
+        result
+
+let skipNumber (buf: int array) (idx: int) (limit: int) : int =
+    if idx < 0 || idx >= limit || limit > buf.Length then -1
+    else
+        let start = if buf.[idx] = 45 then idx + 1 else idx
+        if start >= limit then -1
+        else
+            let d = buf.[start]
+            let intEnd =
+                if d = 48 then start + 1
+                elif d >= 49 && d <= 57 then skipDigits buf start limit
+                else -1
+            if intEnd < 0 then -1
+            else
+                let fracEnd =
+                    if intEnd < limit && buf.[intEnd] = 46 then
+                        let j = skipDigits buf (intEnd + 1) limit
+                        if j = intEnd + 1 then -1 else j
+                    else intEnd
+                if fracEnd < 0 then -1
+                elif fracEnd < limit && (buf.[fracEnd] = 101 || buf.[fracEnd] = 69) then
+                    let expStart =
+                        if fracEnd + 1 < limit && (buf.[fracEnd + 1] = 43 || buf.[fracEnd + 1] = 45) then
+                            fracEnd + 2
+                        else
+                            fracEnd + 1
+                    let expEnd = skipDigits buf expStart limit
+                    if expEnd = expStart then -1 else expEnd
+                else
+                    fracEnd
+
+let matchLiteral (buf: int array) (idx: int) (limit: int) (lit: string) : int =
+    let n = lit.Length
+    if idx >= 0 && idx + n <= limit && limit <= buf.Length && bytesEqualLiteral buf idx n lit then idx + n else -1
+
+let skipScalar (buf: int array) (idx: int) (limit: int) : int =
+    if idx < 0 || idx >= limit || limit > buf.Length then -1
+    else
+        match buf.[idx] with
+        | 34 -> skipJsonString buf idx limit
+        | 116 -> matchLiteral buf idx limit "true"
+        | 102 -> matchLiteral buf idx limit "false"
+        | 110 -> matchLiteral buf idx limit "null"
+        | 45 | 48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 -> skipNumber buf idx limit
+        | _ -> -1
+
+/// Validates one RFC 8259 JSON value starting at `buf.[idx]` in place using typed `JsonParseState`.
+let skipValue (buf: int array) (idx: int) (limit: int) (stack: int array) : int =
+    let mutable cur = idx
+    let mutable depth = 0
+    let mutable state = JsonParseState.ExpectValue
+    let mutable result = -1
+    let mutable running = idx >= 0 && idx <= limit && limit <= buf.Length && stack.Length >= MAX_DEPTH
+    while running do
+        let i = skipWhitespace buf cur limit
+        if i >= limit then
+            running <- false
+        else
+            let b = buf.[i]
+            match state with
+            | JsonParseState.ExpectValue | JsonParseState.AfterArrOpen ->
+                if state = JsonParseState.AfterArrOpen && b = 93 then
+                    depth <- depth - 1
+                    if depth = 0 then
+                        result <- i + 1
+                        running <- false
+                    else
+                        cur <- i + 1
+                        state <- JsonParseState.AfterValue
+                elif b = 123 || b = 91 then
+                    if depth >= MAX_DEPTH then
+                        running <- false
+                    else
+                        stack.[depth] <- if b = 123 then 1 else 2
+                        depth <- depth + 1
+                        cur <- i + 1
+                        state <- if b = 123 then JsonParseState.AfterObjOpen else JsonParseState.AfterArrOpen
+                else
+                    let j = skipScalar buf i limit
+                    if j < 0 then
+                        running <- false
+                    elif depth = 0 then
+                        result <- j
+                        running <- false
+                    else
+                        cur <- j
+                        state <- JsonParseState.AfterValue
+            | JsonParseState.AfterObjOpen | JsonParseState.ExpectKey ->
+                if state = JsonParseState.AfterObjOpen && b = 125 then
+                    depth <- depth - 1
+                    if depth = 0 then
+                        result <- i + 1
+                        running <- false
+                    else
+                        cur <- i + 1
+                        state <- JsonParseState.AfterValue
+                elif b = 34 then
+                    let j = skipJsonString buf i limit
+                    if j < 0 then
+                        running <- false
+                    else
+                        let c = skipWhitespace buf j limit
+                        if c < limit && buf.[c] = 58 then
+                            cur <- c + 1
+                            state <- JsonParseState.ExpectValue
+                        else
+                            running <- false
+                else
+                    running <- false
+            | _ ->
+                let top = stack.[depth - 1]
+                if b = 44 then
+                    cur <- i + 1
+                    state <- if top = 1 then JsonParseState.ExpectKey else JsonParseState.ExpectValue
+                elif (b = 125 && top = 1) || (b = 93 && top = 2) then
+                    depth <- depth - 1
+                    if depth = 0 then
+                        result <- i + 1
+                        running <- false
+                    else
+                        cur <- i + 1
+                        state <- JsonParseState.AfterValue
+                else
+                    running <- false
+    result
+
+let validDocument (buf: int array) (start: int) (endIdx: int) (stack: int array) : bool =
+    let e = skipValue buf start endIdx stack
+    e >= 0 && skipWhitespace buf e endIdx = endIdx
+
+let parseHex4 (buf: int array) (off: int) : int =
+    if off < 0 || off + 4 > buf.Length then -1
+    else
+        let h0 = hexVal buf.[off]
+        let h1 = hexVal buf.[off + 1]
+        let h2 = hexVal buf.[off + 2]
+        let h3 = hexVal buf.[off + 3]
+        if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 then -1
+        else (h0 <<< 12) ||| (h1 <<< 8) ||| (h2 <<< 4) ||| h3
+
+let emitUtf8Codepoint (dst: int array) (cap: int) (pos: int) (cp: int) : int =
+    let lim = if cap < dst.Length then cap else dst.Length
+    if pos < 0 then -1
+    elif cp < 128 then
+        if pos + 1 > lim then -1
+        else
+            dst.[pos] <- cp &&& 127
+            pos + 1
+    elif cp < 2048 then
+        if pos + 2 > lim then -1
+        else
+            dst.[pos] <- (192 ||| (cp >>> 6)) &&& 255
+            dst.[pos + 1] <- (128 ||| (cp &&& 63)) &&& 255
+            pos + 2
+    elif cp < 65536 then
+        if pos + 3 > lim then -1
+        else
+            dst.[pos] <- (224 ||| (cp >>> 12)) &&& 255
+            dst.[pos + 1] <- (128 ||| ((cp >>> 6) &&& 63)) &&& 255
+            dst.[pos + 2] <- (128 ||| (cp &&& 63)) &&& 255
+            pos + 3
+    else
+        if pos + 4 > lim then -1
+        else
+            dst.[pos] <- (240 ||| (cp >>> 18)) &&& 255
+            dst.[pos + 1] <- (128 ||| ((cp >>> 12) &&& 63)) &&& 255
+            dst.[pos + 2] <- (128 ||| ((cp >>> 6) &&& 63)) &&& 255
+            dst.[pos + 3] <- (128 ||| (cp &&& 63)) &&& 255
+            pos + 4
+
+/// Counts Unicode codepoints in UTF-8 slice `buf[off..off+len-1]` with 32-byte ASCII fast-path.
+let countUtf8Codepoints (buf: int array) (off: int) (len: int) : int =
+    if off < 0 || len <= 0 || off + len > buf.Length then 0
+    else
+        let endIdx = off + len
+        let asciiEnd = scanAscii buf off endIdx
+        if asciiEnd >= endIdx then len
+        elif asciiEnd < off then 0
+        else
+            let mutable cps = asciiEnd - off
+            let mutable i = asciiEnd
+            while i < endIdx do
+                invariant (asciiEnd <= i && i <= endIdx)
+                decreases (endIdx - i)
+                if (buf.[i] &&& 192) <> 128 then
+                    cps <- cps + 1
+                i <- i + 1
+            cps
+
+/// Zero-copy JSON string inspection + conditional escape decode into typed `DecodedStrMeta`.
+let decodeJsonStringZeroCopy (buf: int array) (idx: int) (limit: int) (dst: int array) (dstCap: int) (meta: DecodedStrMeta) : bool =
+    let safeCap = if dstCap < dst.Length then dstCap else dst.Length
+    if idx < 0 || idx >= limit || limit > buf.Length || safeCap < 0 || buf.[idx] <> 34 then false
+    else
+        let fastAscii = scanJsonAsciiSafe buf (idx + 1) limit
+        if fastAscii < limit && buf.[fastAscii] = 34 then
+            let n = fastAscii - (idx + 1)
+            meta.NextIdx <- fastAscii + 1
+            meta.ByteLen <- n
+            meta.Codepoints <- n
+            meta.ZeroCopy <- true
+            meta.SliceOff <- idx + 1
+            true
+        else
+            let fastSafe = scanJsonSafe buf fastAscii limit
+            if fastSafe < limit && buf.[fastSafe] = 34 then
+                let n = fastSafe - (idx + 1)
+                let cps = (fastAscii - (idx + 1)) + countUtf8Codepoints buf fastAscii (fastSafe - fastAscii)
+                meta.NextIdx <- fastSafe + 1
+                meta.ByteLen <- n
+                meta.Codepoints <- cps
+                meta.ZeroCopy <- true
+                meta.SliceOff <- idx + 1
+                true
+            else
+                let prefixLen = fastSafe - (idx + 1)
+                if prefixLen > safeCap then false
+                else
+                    if prefixLen > 0 then
+                        Array.blit buf (idx + 1) dst 0 prefixLen
+                    let mutable i = fastSafe
+                    let mutable o = prefixLen
+                    let mutable cps = (fastAscii - (idx + 1)) + countUtf8Codepoints buf fastAscii (fastSafe - fastAscii)
+                    let mutable ok = true
+                    let mutable doneStr = false
+                    while i < limit && ok && not doneStr do
+                        let b = buf.[i]
+                        if b = 34 then
+                            meta.NextIdx <- i + 1
+                            meta.ByteLen <- o
+                            meta.Codepoints <- cps
+                            meta.ZeroCopy <- false
+                            meta.SliceOff <- 0
+                            doneStr <- true
+                        elif b < 32 then
+                            ok <- false
+                        elif b = 92 then
+                            if i + 1 >= limit then
+                                ok <- false
+                            else
+                                let e = buf.[i + 1]
+                                let mapped = decodeSimpleJsonEscape e
+                                if mapped >= 0 then
+                                    if o >= safeCap then ok <- false
+                                    else
+                                        dst.[o] <- mapped &&& 255
+                                        o <- o + 1
+                                        cps <- cps + 1
+                                        i <- i + 2
+                                elif e = 117 && i + 5 < limit then
+                                    let u1 = parseHex4 buf (i + 2)
+                                    if u1 < 0 then
+                                        ok <- false
+                                    elif u1 >= 55296 && u1 <= 56319 then
+                                        if i + 11 < limit && buf.[i + 6] = 92 && buf.[i + 7] = 117 then
+                                            let u2 = parseHex4 buf (i + 8)
+                                            if u2 >= 56320 && u2 <= 57343 then
+                                                let cp = 65536 + ((u1 - 55296) <<< 10) + (u2 - 56320)
+                                                let nextO = emitUtf8Codepoint dst safeCap o cp
+                                                if nextO < 0 then ok <- false
+                                                else
+                                                    o <- nextO
+                                                    cps <- cps + 1
+                                                    i <- i + 12
+                                            else ok <- false
+                                        else ok <- false
+                                    elif u1 >= 56320 && u1 <= 57343 then
+                                        ok <- false
+                                    else
+                                        let nextO = emitUtf8Codepoint dst safeCap o u1
+                                        if nextO < 0 then ok <- false
+                                        else
+                                            o <- nextO
+                                            cps <- cps + 1
+                                            i <- i + 6
+                                else
+                                    ok <- false
+                        else
+                            let runEnd = scanJsonSafe buf i limit
+                            let runLen = runEnd - i
+                            if o + runLen > safeCap then ok <- false
+                            else
+                                Array.blit buf i dst o runLen
+                                cps <- cps + countUtf8Codepoints buf i runLen
+                                o <- o + runLen
+                                i <- runEnd
+                    ok && doneStr
+
+/// Single-pass validated RFC 8259 JSON object scan checking JWT header `alg == "HS256"`.
+let validateJwtHeaderHs256 (buf: int array) (start: int) (endIdx: int) (keyBuf: int array) (kMeta: DecodedStrMeta) (stack: int array) : bool =
+    let first = skipWhitespace buf start endIdx
+    if first >= endIdx || buf.[first] <> 123 then false
+    else
+        let mutable i = skipWhitespace buf (first + 1) endIdx
+        let mutable algOk = false
+        let mutable ok = true
+        let mutable doneObj = false
+        if i < endIdx && buf.[i] = 125 then
+            doneObj <- true
+            i <- i + 1
+        while ok && not doneObj do
+            if i >= endIdx || buf.[i] <> 34 then ok <- false
+            else
+                let decoded = decodeJsonStringZeroCopy buf i endIdx keyBuf keyBuf.Length kMeta
+                let afterKey = if decoded then kMeta.NextIdx else skipJsonString buf i endIdx
+                if afterKey < 0 then ok <- false
+                else
+                    let isAlg =
+                        if not decoded then false
+                        elif kMeta.ZeroCopy then bytesEqualLiteral buf kMeta.SliceOff kMeta.ByteLen "alg"
+                        else bytesEqualLiteral keyBuf 0 kMeta.ByteLen "alg"
+                    let c = skipWhitespace buf afterKey endIdx
+                    if c >= endIdx || buf.[c] <> 58 then ok <- false
+                    else
+                        let v = skipWhitespace buf (c + 1) endIdx
+                        let e =
+                            if isAlg then
+                                if v < endIdx && buf.[v] = 34 && decodeJsonStringZeroCopy buf v endIdx keyBuf keyBuf.Length kMeta then
+                                    algOk <-
+                                        if kMeta.ZeroCopy then bytesEqualLiteral buf kMeta.SliceOff kMeta.ByteLen "HS256"
+                                        else bytesEqualLiteral keyBuf 0 kMeta.ByteLen "HS256"
+                                    kMeta.NextIdx
+                                else
+                                    algOk <- false
+                                    skipValue buf v endIdx stack
+                            else
+                                skipValue buf v endIdx stack
+                        if e < 0 then ok <- false
+                        else
+                            let n = skipWhitespace buf e endIdx
+                            if n < endIdx && buf.[n] = 44 then
+                                i <- skipWhitespace buf (n + 1) endIdx
+                            elif n < endIdx && buf.[n] = 125 then
+                                i <- n + 1
+                                doneObj <- true
+                            else
+                                ok <- false
+        ok && doneObj && algOk && skipWhitespace buf i endIdx = endIdx
+
+/// Single-pass validated RFC 8259 JSON object scan extracting JWT payload `exp`, `sub`, `username`.
+/// Returns register-packed `JwtFieldIdx` (BitPacked i64, zero allocation).
+let scanJwtPayloadObject (buf: int array) (start: int) (endIdx: int) (keyBuf: int array) (kMeta: DecodedStrMeta) (stack: int array) : JwtFieldIdx =
+    let first = skipWhitespace buf start endIdx
+    if first >= endIdx || buf.[first] <> 123 then
+        { ExpPlus1 = 0; SubPlus1 = 0; NamePlus1 = 0; Ok = false }
+    else
+        let mutable i = skipWhitespace buf (first + 1) endIdx
+        let mutable exp1 = 0
+        let mutable sub1 = 0
+        let mutable name1 = 0
+        let mutable ok = true
+        let mutable doneObj = false
+        if i < endIdx && buf.[i] = 125 then
+            doneObj <- true
+            i <- i + 1
+        while ok && not doneObj do
+            if i >= endIdx || buf.[i] <> 34 then ok <- false
+            else
+                let decoded = decodeJsonStringZeroCopy buf i endIdx keyBuf keyBuf.Length kMeta
+                let afterKey = if decoded then kMeta.NextIdx else skipJsonString buf i endIdx
+                if afterKey < 0 then ok <- false
+                else
+                    let fieldId =
+                        if not decoded then 0
+                        else
+                            let kLen = kMeta.ByteLen
+                            if kMeta.ZeroCopy then
+                                let kOff = kMeta.SliceOff
+                                match kLen with
+                                | 3 ->
+                                    if buf.[kOff] = 101 && buf.[kOff + 1] = 120 && buf.[kOff + 2] = 112 then 1
+                                    elif buf.[kOff] = 115 && buf.[kOff + 1] = 117 && buf.[kOff + 2] = 98 then 2
+                                    else 0
+                                | 8 -> if bytesEqualLiteral buf kOff 8 "username" then 3 else 0
+                                | _ -> 0
+                            else
+                                match kLen with
+                                | 3 ->
+                                    if keyBuf.[0] = 101 && keyBuf.[1] = 120 && keyBuf.[2] = 112 then 1
+                                    elif keyBuf.[0] = 115 && keyBuf.[1] = 117 && keyBuf.[2] = 98 then 2
+                                    else 0
+                                | 8 -> if bytesEqualLiteral keyBuf 0 8 "username" then 3 else 0
+                                | _ -> 0
+                    let c = skipWhitespace buf afterKey endIdx
+                    if c >= endIdx || buf.[c] <> 58 then ok <- false
+                    else
+                        let v = skipWhitespace buf (c + 1) endIdx
+                        let e = skipValue buf v endIdx stack
+                        if e < 0 then ok <- false
+                        else
+                            match fieldId with
+                            | 1 -> exp1 <- v + 1
+                            | 2 -> sub1 <- v + 1
+                            | 3 -> name1 <- v + 1
+                            | _ -> ()
+                            let n = skipWhitespace buf e endIdx
+                            if n < endIdx && buf.[n] = 44 then
+                                i <- skipWhitespace buf (n + 1) endIdx
+                            elif n < endIdx && buf.[n] = 125 then
+                                i <- n + 1
+                                doneObj <- true
+                            else
+                                ok <- false
+        if ok && doneObj && skipWhitespace buf i endIdx = endIdx then
+            { ExpPlus1 = exp1; SubPlus1 = sub1; NamePlus1 = name1; Ok = true }
+        else
+            { ExpPlus1 = 0; SubPlus1 = 0; NamePlus1 = 0; Ok = false }
+
+/// Single-pass validated RFC 8259 JSON object scan extracting top-level `"body"` member value index.
+/// Returns `bodyValIdx` (>= 0), `-2` when valid JSON without `"body"`, or `-1` on invalid JSON.
+let scanPostBodyObject (buf: int array) (start: int) (endIdx: int) (keyBuf: int array) (kMeta: DecodedStrMeta) (stack: int array) : int =
+    let first = skipWhitespace buf start endIdx
+    if first >= endIdx then -1
+    elif buf.[first] <> 123 then
+        if validDocument buf first endIdx stack then -2 else -1
+    else
+        let mutable i = skipWhitespace buf (first + 1) endIdx
+        let mutable bodyIdx = -2
+        let mutable ok = true
+        let mutable doneObj = false
+        if i < endIdx && buf.[i] = 125 then
+            doneObj <- true
+            i <- i + 1
+        while ok && not doneObj do
+            if i >= endIdx || buf.[i] <> 34 then ok <- false
+            else
+                let decoded = decodeJsonStringZeroCopy buf i endIdx keyBuf keyBuf.Length kMeta
+                let afterKey = if decoded then kMeta.NextIdx else skipJsonString buf i endIdx
+                if afterKey < 0 then ok <- false
+                else
+                    let isBody =
+                        if not decoded || kMeta.ByteLen <> 4 then false
+                        elif kMeta.ZeroCopy then
+                            let kOff = kMeta.SliceOff
+                            buf.[kOff] = 98 && buf.[kOff + 1] = 111 && buf.[kOff + 2] = 100 && buf.[kOff + 3] = 121
+                        else
+                            keyBuf.[0] = 98 && keyBuf.[1] = 111 && keyBuf.[2] = 100 && keyBuf.[3] = 121
+                    let c = skipWhitespace buf afterKey endIdx
+                    if c >= endIdx || buf.[c] <> 58 then ok <- false
+                    else
+                        let v = skipWhitespace buf (c + 1) endIdx
+                        let e = skipValue buf v endIdx stack
+                        if e < 0 then ok <- false
+                        else
+                            if isBody then bodyIdx <- v
+                            let n = skipWhitespace buf e endIdx
+                            if n < endIdx && buf.[n] = 44 then
+                                i <- skipWhitespace buf (n + 1) endIdx
+                            elif n < endIdx && buf.[n] = 125 then
+                                i <- n + 1
+                                doneObj <- true
+                            else
+                                ok <- false
+        if ok && doneObj && skipWhitespace buf i endIdx = endIdx then bodyIdx else -1
+
+// ---- Fast compact JSON byte-buffer writers (pure Zone A, 2-digit reciprocal int formatting, auto-SIMD escaping) ----
+
+let appendByte (dst: int array) (cap: int) (pos: int) (b: int) : int =
+    let lim = if cap < dst.Length then cap else dst.Length
+    if pos < 0 || pos >= lim then -1
+    else
+        dst.[pos] <- b &&& 255
+        pos + 1
+
+let appendAscii (dst: int array) (cap: int) (pos: int) (s: string) : int =
+    let lim = if cap < dst.Length then cap else dst.Length
+    let n = s.Length
+    if pos < 0 || pos + n > lim then -1
+    else
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            dst.[pos + i] <- (int s.[i]) &&& 255
+            i <- i + 1
+        pos + n
+
+let int64Digits (u: int) : int =
+    if u < 10 then 1
+    elif u < 100 then 2
+    elif u < 1000 then 3
+    elif u < 10000 then 4
+    elif u < 100000 then 5
+    elif u < 1000000 then 6
+    elif u < 10000000 then 7
+    elif u < 100000000 then 8
+    elif u < 1000000000 then 9
+    elif u < 10000000000 then 10
+    elif u < 100000000000 then 11
+    elif u < 1000000000000 then 12
+    else
+        let mutable x = u
+        let mutable d = 0
+        while x > 0 do
+            d <- d + 1
+            x <- x / 10
+        d
+
+/// Fast decimal formatter: 2 digits per division via exact reciprocal `(rem * 205) >>> 11`, writing backwards (no reverse).
+let appendInt64 (dst: int array) (cap: int) (pos: int) (v: int) : int =
+    let lim = if cap < dst.Length then cap else dst.Length
+    if pos < 0 || lim < 0 then -1
+    elif v >= 0 && v < 10 then
+        if pos >= lim then -1
+        else
+            dst.[pos] <- (48 + v) &&& 255
+            pos + 1
+    elif v >= 10 && v < 100 then
+        if pos + 2 > lim then -1
+        else
+            let hi = (v * 205) >>> 11
+            let lo = v - hi * 10
+            dst.[pos] <- (48 + hi) &&& 255
+            dst.[pos + 1] <- (48 + lo) &&& 255
+            pos + 2
+    elif v < 0 then
+        // Challenge IDs, counts, and uptime are non-negative; handle general negative safely
+        if v = (-9223372036854775807 - 1) then appendAscii dst lim pos "-9223372036854775808"
+        else
+            let p1 = appendByte dst lim pos 45
+            if p1 < 0 then -1
+            else
+                let u = 0 - v
+                let n = int64Digits u
+                let endPos = p1 + n
+                if endPos > lim then -1
+                else
+                    let mutable cur = u
+                    let mutable w = endPos
+                    while cur >= 100 do
+                        let q = cur / 100
+                        let rem = cur - q * 100
+                        let hi = (rem * 205) >>> 11
+                        let lo = rem - hi * 10
+                        w <- w - 2
+                        dst.[w] <- (48 + hi) &&& 255
+                        dst.[w + 1] <- (48 + lo) &&& 255
+                        cur <- q
+                    if cur >= 10 then
+                        let hi = (cur * 205) >>> 11
+                        let lo = cur - hi * 10
+                        dst.[p1] <- (48 + hi) &&& 255
+                        dst.[p1 + 1] <- (48 + lo) &&& 255
+                    else
+                        dst.[p1] <- (48 + cur) &&& 255
+                    endPos
+    else
+        let n =
+            if v < 1000 then 3
+            elif v < 10000 then 4
+            elif v < 100000 then 5
+            elif v < 1000000 then 6
+            elif v < 10000000 then 7
+            elif v < 100000000 then 8
+            elif v < 1000000000 then 9
+            else int64Digits v
+        let endPos = pos + n
+        if endPos > lim then -1
+        else
+            let mutable u = v
+            let mutable w = endPos
+            while u >= 100 do
+                let q = u / 100
+                let rem = u - q * 100
+                let hi = (rem * 205) >>> 11
+                let lo = rem - hi * 10
+                w <- w - 2
+                dst.[w] <- (48 + hi) &&& 255
+                dst.[w + 1] <- (48 + lo) &&& 255
+                u <- q
+            if u >= 10 then
+                let hi = (u * 205) >>> 11
+                let lo = u - hi * 10
+                dst.[pos] <- (48 + hi) &&& 255
+                dst.[pos + 1] <- (48 + lo) &&& 255
+            else
+                dst.[pos] <- (48 + u) &&& 255
+            endPos
+
+/// Appends JSON-escaped content (WITHOUT outer quotes) from Clef octet slice `src[off..off+len-1]`
+/// using 32-byte auto-SIMD `scanJsonSafe` + bulk `Array.blit`.
+let appendEscapedBytesInner (dst: int array) (cap: int) (pos: int) (src: int array) (off: int) (len: int) : int =
+    let lim = if cap < dst.Length then cap else dst.Length
+    if pos < 0 || off < 0 || len < 0 || off + len > src.Length then -1
+    else
+        let endIdx = off + len
+        let mutable p = pos
+        let mutable i = off
+        while i < endIdx && p >= 0 do
+            let safeEnd = scanJsonSafe src i endIdx
+            let runLen = safeEnd - i
+            if runLen > 0 then
+                if p + runLen > lim then p <- -1
+                else
+                    Array.blit src i dst p runLen
+                    p <- p + runLen
+                    i <- safeEnd
+            if i < endIdx && p >= 0 then
+                let b = src.[i]
+                if b = 34 || b = 92 then
+                    if p + 2 > lim then p <- -1
+                    else
+                        dst.[p] <- 92
+                        dst.[p + 1] <- b &&& 255
+                        p <- p + 2
+                elif b = 8 || b = 9 || b = 10 || b = 12 || b = 13 then
+                    if p + 2 > lim then p <- -1
+                    else
+                        let esc =
+                            match b with
+                            | 8 -> 98
+                            | 9 -> 116
+                            | 10 -> 110
+                            | 12 -> 102
+                            | _ -> 114
+                        dst.[p] <- 92
+                        dst.[p + 1] <- esc &&& 255
+                        p <- p + 2
+                else
+                    if p + 6 > lim then p <- -1
+                    else
+                        dst.[p] <- 92
+                        dst.[p + 1] <- 117
+                        dst.[p + 2] <- 48
+                        dst.[p + 3] <- 48
+                        dst.[p + 4] <- (hexDigitChar (b >>> 4)) &&& 255
+                        dst.[p + 5] <- (hexDigitChar (b &&& 15)) &&& 255
+                        p <- p + 6
+                i <- i + 1
+        p

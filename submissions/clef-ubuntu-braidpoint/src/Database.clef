@@ -1,341 +1,174 @@
-/// SQLite connection setup, prepared statements and zero-copy row serialisation into the response buffer.
-/// Text columns are streamed from borrowed sqlite3_column_text views; no Clef string is built from row data.
+// Zone B (Storage Seam): SQLite 3.54.1 lifecycle, typed PreparedStmts record, and durable write operations.
+// Returns domain enums (`DbHealthStatus`, `LikeOutcome`) — never raw HTTP status codes.
 module ChallengeServer.Database
 
 open Fidelity.SQLite.Types
-open Fidelity.SQLite.Connection.Api
-open Fidelity.SQLite.Statement.Api
-open Fidelity.Data.JSON
+open Fidelity.SQLite.Connection
+open Fidelity.SQLite.Statement
+open ChallengeServer.Domain
+open ChallengeServer.PosixHost
+open ChallengeServer.Json
+open ChallengeServer.BTree
 
-let S_HEALTH = 0
-let S_FEED = 1
-let S_GET_POST = 2
-let S_INSERT_POST = 3
-let S_INSERT_LIKE = 4
-let S_POST_EXISTS = 5
-let STATEMENT_COUNT = 6
+type PreparedStmts = {
+    mutable Health: int
+    mutable InsertPost: int
+    mutable InsertLike: int
+    mutable BeginTx: int
+    mutable CommitTx: int
+    mutable RollbackTx: int
+}
 
-let inline drop (x: int) : unit = ()
+let createEmptyStmts () : PreparedStmts = {
+    Health = 0; InsertPost = 0; InsertLike = 0; BeginTx = 0; CommitTx = 0; RollbackTx = 0
+}
 
-/// Appends `"key":` (optionally preceded by `,` or `{`) without backslash escapes in string literals.
-let appendKey (dst: int array) (cap: int) (pos: int) (prefixByte: int) (key: string) : int =
-    let p0 = if prefixByte > 0 then Json.appendByte dst cap pos prefixByte else pos
-    let p1 = Json.appendByte dst cap p0 34
-    let p2 = Json.appendLiteralBytes dst cap p1 key
-    let p3 = Json.appendByte dst cap p2 34
-    Json.appendByte dst cap p3 58
+let execPragma (db: int) (sql: string) : bool =
+    sqlite3_exec db sql 0 0 0 = SQLITE_OK
 
-let appendEmptyQuotes (dst: int array) (cap: int) (pos: int) : int =
-    let p0 = Json.appendByte dst cap pos 34
-    Json.appendByte dst cap p0 34
+let prepareOne (db: int) (sql: string) : int =
+    let outStmt : int array = Array.zeroCreate 1
+    let rc = sqlite3_prepare_v3 db sql sql.Length SQLITE_PREPARE_PERSISTENT outStmt 0
+    if rc = SQLITE_OK && outStmt.[0] <> 0 then outStmt.[0]
+    else
+        if outStmt.[0] <> 0 then
+            let _ = sqlite3_finalize outStmt.[0]
+            ()
+        0
 
-/// Finalizes all prepared statements in `stmts` and closes `db`.
-let closeDatabase (db: CHandle<sqlite3>) (stmts: option<CHandle<sqlite3_stmt>> array) : int =
-    let rec finalizeAll (i: int) (err: int) : int =
-        if i >= STATEMENT_COUNT || i >= Array.length stmts then err
-        else
-            let nextErr =
-                match Array.get stmts i with
-                | None -> err
-                | Some stmt ->
-                    let r = sqlite3_finalize (Some stmt)
-                    Array.set stmts i None
-                    if r <> 0 && err = 0 then r else err
-            finalizeAll (i + 1) nextErr
-    let stmtErr = finalizeAll 0 0
-    let closeRc = sqlite3_close_v2 (Some db)
-    if stmtErr <> 0 then stmtErr else closeRc
+let finalizeOne (stmt: int) : unit =
+    if stmt <> 0 then
+        let _ = sqlite3_finalize stmt
+        ()
 
-/// Attaches the database file as schema `feed`. The path is bound as a zero-copy ReadOnlyView over `path`.
-let attach (db: CHandle<sqlite3>) (path: int array) (pathLen: int) (slot: option<CHandle<sqlite3_stmt>> array) : int =
-    let sql = "ATTACH DATABASE CAST(?1 AS TEXT) AS feed"
-    let rc = sqlite3_prepare_v2 db sql sql.Length slot None
-    match Array.get slot 0 with
-    | None -> 1
-    | Some stmt ->
-        let optStmt: option<CHandle<sqlite3_stmt>> = Some stmt
-        let view = ReadOnlyView.ofArray path
-        let brc =
-            if rc = 0 && pathLen > 0 && pathLen <= ReadOnlyView.length view then
-                sqlite3_bind_blob optStmt 1 (Some view) pathLen
-            else 1
-        let src = if brc = 0 then sqlite3_step stmt else 1
-        let frc = sqlite3_finalize optStmt
-        Array.set slot 0 None
-        if brc = 0 && src = 101 && frc = 0 then 0 else 1
+let closeDatabase (db: int) (stmts: PreparedStmts) : unit =
+    finalizeOne stmts.Health; stmts.Health <- 0
+    finalizeOne stmts.InsertPost; stmts.InsertPost <- 0
+    finalizeOne stmts.InsertLike; stmts.InsertLike <- 0
+    finalizeOne stmts.BeginTx; stmts.BeginTx <- 0
+    finalizeOne stmts.CommitTx; stmts.CommitTx <- 0
+    finalizeOne stmts.RollbackTx; stmts.RollbackTx <- 0
+    if db <> 0 then
+        let _ = sqlite3_close_v2 db
+        ()
 
-let prepare (db: CHandle<sqlite3>) (sql: string) (slot: option<CHandle<sqlite3_stmt>> array) (stmts: option<CHandle<sqlite3_stmt>> array) (idx: int) : int =
-    let nByte = sql.Length
-    let rc = if nByte > 0 then sqlite3_prepare_v2 db sql nByte slot None else 1
-    match Array.get slot 0 with
-    | None -> 1
-    | Some stmt ->
-        if rc = 0 && idx >= 0 && idx < Array.length stmts then
-            Array.set stmts idx (Some stmt)
-            Array.set slot 0 None
+let openDatabase (stmts: PreparedStmts) : int =
+    let _ = sqlite3_initialize ()
+    let pathPtr = c_getenv "SQLITE_PATH"
+    if pathPtr = 0 then 0
+    else
+        let dbOut : int array = Array.zeroCreate 1
+        let rc = sqlite3_open_v2_ptr pathPtr dbOut (SQLITE_OPEN_READWRITE ||| SQLITE_OPEN_NOMUTEX) (strAddr "unix-excl")
+        let db = dbOut.[0]
+        if rc <> SQLITE_OK || db = 0 then
+            if db <> 0 then
+                let _ = sqlite3_close_v2 db
+                ()
             0
         else
-            drop (sqlite3_finalize (Some stmt))
-            Array.set slot 0 None
-            1
-
-let pragma (db: CHandle<sqlite3>) (sql: string) (slot: option<CHandle<sqlite3_stmt>> array) : int =
-    let nByte = sql.Length
-    let rc = if nByte > 0 then sqlite3_prepare_v2 db sql nByte slot None else 1
-    match Array.get slot 0 with
-    | None -> 1
-    | Some stmt ->
-        let optStmt: option<CHandle<sqlite3_stmt>> = Some stmt
-        let src = if rc = 0 then sqlite3_step stmt else 1
-        let frc = sqlite3_finalize optStmt
-        Array.set slot 0 None
-        if rc = 0 && (src = 100 || src = 101) && frc = 0 then 0 else 1
-
-/// Opens the connection, attaches $SQLITE_PATH, applies PRAGMAs and prepares the six statements.
-/// Returns 0 on success. The handle is left in dbSlot[0].
-let openDatabase (path: int array) (pathLen: int) (dbSlot: option<CHandle<sqlite3>> array) (slot: option<CHandle<sqlite3_stmt>> array) (stmts: option<CHandle<sqlite3_stmt>> array) : int =
-    let rc = sqlite3_open_v2 "" dbSlot 6 None
-    match Array.get dbSlot 0 with
-    | None -> 1
-    | Some db ->
-        let attached = if rc = 0 then attach db path pathLen slot else 1
-        let p1 = if attached = 0 then pragma db "PRAGMA feed.journal_mode=WAL" slot else 1
-        let p2 = if p1 = 0 then pragma db "PRAGMA feed.synchronous=NORMAL" slot else 1
-        let p3 = if p2 = 0 then pragma db "PRAGMA feed.mmap_size=268435456" slot else 1
-        let p4 = if p3 = 0 then pragma db "PRAGMA feed.cache_size=-65536" slot else 1
-        let p5 = if p4 = 0 then pragma db "PRAGMA temp_store=MEMORY" slot else 1
-        let p6 = if p5 = 0 then sqlite3_busy_timeout db 5000 else 1
-        let s0 = if p6 = 0 then prepare db "SELECT 1" slot stmts S_HEALTH else 1
-        let s1 =
-            if s0 = 0 then
-                prepare db "SELECT p.id, p.body, p.created_at, u.username, (SELECT count(*) FROM feed.likes l WHERE l.post_id = p.id) FROM feed.posts p JOIN feed.users u ON u.id = p.user_id ORDER BY p.created_at DESC, p.id DESC LIMIT 20" slot stmts S_FEED
-            else 1
-        let s2 =
-            if s1 = 0 then
-                prepare db "SELECT p.id, p.body, p.created_at, u.username, (SELECT count(*) FROM feed.likes l WHERE l.post_id = p.id) FROM feed.posts p JOIN feed.users u ON u.id = p.user_id WHERE p.id = ?1" slot stmts S_GET_POST
-            else 1
-        let s3 =
-            if s2 = 0 then
-                prepare db "INSERT INTO feed.posts (user_id, body) VALUES (?1, CAST(?2 AS TEXT)) RETURNING id, created_at" slot stmts S_INSERT_POST
-            else 1
-        let s4 =
-            if s3 = 0 then
-                prepare db "INSERT INTO feed.likes (user_id, post_id) SELECT ?1, id FROM feed.posts WHERE id = ?2 ON CONFLICT (user_id, post_id) DO NOTHING" slot stmts S_INSERT_LIKE
-            else 1
-        let s5 = if s4 = 0 then prepare db "SELECT 1 FROM feed.posts WHERE id = ?1" slot stmts S_POST_EXISTS else 1
-        if s5 = 0 then 0
-        else
-            drop (closeDatabase db stmts)
-            Array.set dbSlot 0 None
-            2
-
-/// Dedicated in-memory self-check for `CLEF_VERIFY_PROOFS_ONLY=1`: exercises `Region`, `sqlite3_open_v2`,
-/// `sqlite3_prepare_v2`, `sqlite3_bind_blob` (`ReadOnlyView`), `sqlite3_bind_text`, `sqlite3_step`,
-/// `sqlite3_column_text` + `sqlite3_column_bytes` (consumed via `Json.appendQuotedReadOnlyView`),
-/// `sqlite3_reset`, `sqlite3_clear_bindings`, `sqlite3_finalize`, and `sqlite3_close_v2`.
-let verifyProofsSelfCheck (dbSlot: option<CHandle<sqlite3>> array) (slot: option<CHandle<sqlite3_stmt>> array) : int =
-    let rc = sqlite3_open_v2 ":memory:" dbSlot 6 None
-    match Array.get dbSlot 0 with
-    | None -> 3
-    | Some db ->
-        let sql = "SELECT CAST(?1 AS TEXT), ?2"
-        let prc = if rc = 0 then sqlite3_prepare_v2 db sql sql.Length slot None else 1
-        let runRc =
-            match Array.get slot 0 with
-            | None -> 3
-            | Some stmt ->
-                let region = Region.create 16
-                let backing = Region.alloc<int> region 4
-                let outBuf = Region.alloc<int> region 16
-                Array.set backing 0 65
-                let view = ReadOnlyView.ofArray backing
-                let optStmt: option<CHandle<sqlite3_stmt>> = Some stmt
-                let b1 = if prc = 0 then sqlite3_bind_blob optStmt 1 (Some view) 1 else 1
-                let b2 = if b1 = 0 then sqlite3_bind_text optStmt 2 (Some "OK") 2 else 1
-                let s1 = if b2 = 0 then sqlite3_step stmt else 1
-                let col0 = 0
-                let col1 = 1
-                let text0 = sqlite3_column_text stmt col0
-                let len0 = sqlite3_column_bytes stmt col0
-                let pos1 =
-                    match text0 with
-                    | None -> -1
-                    | Some bytes0 -> Json.appendQuotedReadOnlyView outBuf 16 0 bytes0 len0
-                let text1 = sqlite3_column_text stmt col1
-                let len1 = sqlite3_column_bytes stmt col1
-                let pos2 =
-                    match text1 with
-                    | None -> -1
-                    | Some bytes1 -> Json.appendQuotedReadOnlyView outBuf 16 pos1 bytes1 len1
-                let s2 = if s1 = 100 then sqlite3_step stmt else 1
-                let rrc = sqlite3_reset stmt
-                let crc = sqlite3_clear_bindings stmt
-                let frc = sqlite3_finalize optStmt
-                Array.set slot 0 None
-                Region.release region
-                if b1 = 0 && b2 = 0 && s1 = 100 && s2 = 101 && pos1 = 3 && pos2 = 7 && rrc = 0 && crc = 0 && frc = 0 then 0 else 3
-        let closeRc = sqlite3_close_v2 (Some db)
-        Array.set dbSlot 0 None
-        if runRc = 0 && closeRc = 0 then 0 else 3
-
-/// Appends one post object from the current row of `stmt`.
-/// Each borrowed view is read with its sqlite3_column_bytes extent and consumed before the caller steps or resets.
-let appendPostRow (stmt: CHandle<sqlite3_stmt>) (dst: int array) (cap: int) (pos: int) : int =
-    let idCol = 0
-    let bodyCol = 1
-    let createdCol = 2
-    let authorCol = 3
-    let likesCol = 4
-    let id = sqlite3_column_int64 stmt idCol
-    let likes = sqlite3_column_int64 stmt likesCol
-    let p0 = appendKey dst cap pos 123 "id"
-    let p1 = Json.appendInt64 dst cap p0 id
-    let p2 = appendKey dst cap p1 44 "body"
-    let bodyText = sqlite3_column_text stmt bodyCol
-    let bodyLen = sqlite3_column_bytes stmt bodyCol
-    let p3 =
-        match bodyText with
-        | None -> appendEmptyQuotes dst cap p2
-        | Some view -> Json.appendQuotedReadOnlyView dst cap p2 view bodyLen
-    let p4 = appendKey dst cap p3 44 "created_at"
-    let createdText = sqlite3_column_text stmt createdCol
-    let createdLen = sqlite3_column_bytes stmt createdCol
-    let p5 =
-        match createdText with
-        | None -> appendEmptyQuotes dst cap p4
-        | Some view -> Json.appendQuotedReadOnlyView dst cap p4 view createdLen
-    let p6 = appendKey dst cap p5 44 "author"
-    let authorText = sqlite3_column_text stmt authorCol
-    let authorLen = sqlite3_column_bytes stmt authorCol
-    let p7 =
-        match authorText with
-        | None -> appendEmptyQuotes dst cap p6
-        | Some view -> Json.appendQuotedReadOnlyView dst cap p6 view authorLen
-    let p8 = appendKey dst cap p7 44 "like_count"
-    let p9 = Json.appendInt64 dst cap p8 likes
-    Json.appendByte dst cap p9 125
-
-/// 200 when SELECT 1 returns 1, otherwise 503.
-let health (stmts: option<CHandle<sqlite3_stmt>> array) : int =
-    match Array.get stmts S_HEALTH with
-    | None -> 503
-    | Some stmt ->
-        let rc = sqlite3_step stmt
-        let v = if rc = 100 then sqlite3_column_int stmt 0 else 0
-        let rrc = sqlite3_reset stmt
-        if rc = 100 && v = 1 && rrc = 0 then 200 else 503
-
-/// Appends {"posts":[...]} at `pos`. Returns the new position or -1.
-let feed (stmts: option<CHandle<sqlite3_stmt>> array) (dst: int array) (cap: int) (pos: int) : int =
-    match Array.get stmts S_FEED with
-    | None -> -1
-    | Some stmt ->
-        let rec stepRows (cur: int) (first: bool) : (int * int) =
-            let rc = sqlite3_step stmt
-            if rc <> 100 || cur < 0 then (rc, cur)
+            let pragmasOk =
+                execPragma db "PRAGMA journal_mode=WAL"
+                && execPragma db "PRAGMA synchronous=NORMAL"
+                && execPragma db "PRAGMA temp_store=MEMORY"
+                && execPragma db "PRAGMA cache_size=-131072"
+                && execPragma db "PRAGMA mmap_size=0"
+                && execPragma db "PRAGMA wal_autocheckpoint=0"
+                && (sqlite3_busy_timeout db 5000 = SQLITE_OK)
+            if not pragmasOk then
+                closeDatabase db stmts
+                0
             else
-                let sepPos = if first then cur else Json.appendByte dst cap cur 44
-                let nextPos = appendPostRow stmt dst cap sepPos
-                stepRows nextPos false
-        let p0 = appendKey dst cap pos 123 "posts"
-        let startPos = Json.appendByte dst cap p0 91
-        let (rc, endPos) = stepRows startPos true
+                stmts.Health <- prepareOne db "SELECT 1"
+                stmts.InsertPost <- prepareOne db "INSERT INTO posts (user_id, body, created_at) VALUES (?1, ?2, ?3)"
+                stmts.InsertLike <- prepareOne db "INSERT INTO likes (user_id, post_id) SELECT ?1, id FROM posts WHERE id = ?2 ON CONFLICT (user_id, post_id) DO NOTHING"
+                stmts.BeginTx <- prepareOne db "BEGIN"
+                stmts.CommitTx <- prepareOne db "COMMIT"
+                stmts.RollbackTx <- prepareOne db "ROLLBACK"
+                let allPrep =
+                    stmts.Health <> 0 && stmts.InsertPost <> 0 && stmts.InsertLike <> 0
+                    && stmts.BeginTx <> 0 && stmts.CommitTx <> 0 && stmts.RollbackTx <> 0
+                if allPrep then
+                    let chunkBuf : int array = Array.zeroCreate 1
+                    let chunkAddr = i64Addr chunkBuf
+                    storeU32 chunkAddr 67108864
+                    let _ = sqlite3_file_control db "main" SQLITE_FCNTL_CHUNK_SIZE chunkAddr
+                    let fd = c_open_ptr pathPtr (O_RDONLY ||| O_CLOEXEC) 0
+                    if fd >= 0 then
+                        let _ = sysFadviseDontneed fd
+                        let _ = c_close fd
+                        ()
+                    db
+                else
+                    closeDatabase db stmts
+                    0
+
+let execTxStmt (stmt: int) : bool =
+    if stmt = 0 then false
+    else
+        let rc = sqlite3_step stmt
         let rrc = sqlite3_reset stmt
-        if rc = 101 && rrc = 0 && endPos >= 0 then
-            let p1 = Json.appendByte dst cap endPos 93
-            Json.appendByte dst cap p1 125
+        rc = SQLITE_DONE && rrc = SQLITE_OK
+
+let checkHealth (stmts: PreparedStmts) : DbHealthStatus =
+    let stmt = stmts.Health
+    if stmt = 0 then DbHealthStatus.Degraded
+    else
+        let rc = sqlite3_step stmt
+        let v = if rc = SQLITE_ROW then sqlite3_column_int stmt 0 else 0
+        let rrc = sqlite3_reset stmt
+        if rc = SQLITE_ROW && v = 1 && rrc = SQLITE_OK then DbHealthStatus.Healthy
+        else DbHealthStatus.Degraded
+
+/// Fast 1-step durable `POST /posts` (no RETURNING ephemeral table, zero-copy SQLITE_STATIC slice bind).
+/// Writes 201 JSON straight into `tx[startPos..]`. Returns `endPos` or -1 on error.
+let createPostDirectSlice (db: int) (stmts: PreparedStmts) (userId: int)
+                          (body: int array) (bodyOff: int) (bodyLen: int)
+                          (name: int array) (nameOff: int) (nameLen: int)
+                          (isoBuf: int array)
+                          (tx: int array) (txBase: int) (cap: int) (startPos: int) (lits: JsonLiterals) : int =
+    let stmt = stmts.InsertPost
+    if stmt = 0 then -1
+    else
+        let bodyPtr = (bufAddr body) + bodyOff
+        let isoPtr = bufAddr isoBuf
+        let b1 = sqlite3_bind_int64 stmt 1 userId
+        let b2 = if b1 = SQLITE_OK then sqlite3_bind_text_ptr stmt 2 bodyPtr bodyLen SQLITE_STATIC else SQLITE_ERROR
+        let b3 = if b2 = SQLITE_OK then sqlite3_bind_text_ptr stmt 3 isoPtr 24 SQLITE_STATIC else SQLITE_ERROR
+        let rc = if b3 = SQLITE_OK then sqlite3_step stmt else SQLITE_ERROR
+        let id = if rc = SQLITE_DONE then sqlite3_last_insert_rowid db else 0
+        let rrc = sqlite3_reset stmt
+        if rc = SQLITE_DONE && rrc = SQLITE_OK && id > 0 then
+            let p0 = copyLit txBase cap startPos lits.PostOpen 14
+            let p1 = appendInt64 tx cap p0 id
+            let p2 = copyLit txBase cap p1 lits.BodyKey 9
+            let p3 = appendEscapedBytesInner tx cap p2 body bodyOff bodyLen
+            let p4 = copyLit txBase cap p3 lits.CreatedKey 16
+            let p5 =
+                if p4 < 0 || p4 + 24 > cap then -1
+                else
+                    memcpyRaw (txBase + p4) isoPtr 24
+                    p4 + 24
+            let p6 = copyLit txBase cap p5 lits.AuthorKey 12
+            let p7 = appendEscapedBytesInner tx cap p6 name nameOff nameLen
+            copyLit txBase cap p7 lits.LikesZero 18
         else -1
 
-/// Appends {"post":{...}} at `pos`. Returns the new position, -2 when the post does not exist, -1 on error.
-let getPost (stmts: option<CHandle<sqlite3_stmt>> array) (postId: int) (dst: int array) (cap: int) (pos: int) : int =
-    match Array.get stmts S_GET_POST with
-    | None -> -1
-    | Some stmt ->
-        let optStmt: option<CHandle<sqlite3_stmt>> = Some stmt
-        let brc = sqlite3_bind_int64 optStmt 1 postId
-        let rc = if brc = 0 then sqlite3_step stmt else 1
-        let cur =
-            if rc = 100 then
-                let p0 = appendKey dst cap pos 123 "post"
-                let p1 = appendPostRow stmt dst cap p0
-                Json.appendByte dst cap p1 125
-            else -1
+/// Durable `POST /posts/:id/like` returning domain `LikeOutcome`; uses direct B-tree existence probe on 0-row change.
+let likePost (db: int) (stmts: PreparedStmts) (bt: BTreeState) (userId: int) (postId: int) : LikeOutcome =
+    let stmt = stmts.InsertLike
+    if stmt = 0 then LikeOutcome.Error
+    else
+        let b1 = sqlite3_bind_int64 stmt 1 userId
+        let b2 = if b1 = SQLITE_OK then sqlite3_bind_int64 stmt 2 postId else SQLITE_ERROR
+        let rc = if b1 = SQLITE_OK && b2 = SQLITE_OK then sqlite3_step stmt else SQLITE_ERROR
+        let changed = if rc = SQLITE_DONE then sqlite3_changes64 db else 0
         let rrc = sqlite3_reset stmt
-        if brc <> 0 || rrc <> 0 then -1
-        elif rc = 100 then cur
-        elif rc = 101 then -2
-        else -1
-
-/// Inserts a post and appends the 201 body at `pos`. `body[0..bodyLen)` is bound as a retained
-/// read-only view and released by sqlite3_clear_bindings before the function returns.
-/// The second step returns SQLITE_DONE after the autocommit transaction commits.
-let createPost (stmts: option<CHandle<sqlite3_stmt>> array) (userId: int) (body: int array) (bodyLen: int) (name: int array) (nameLen: int) (dst: int array) (cap: int) (pos: int) : int =
-    match Array.get stmts S_INSERT_POST with
-    | None -> -1
-    | Some stmt ->
-        let optStmt: option<CHandle<sqlite3_stmt>> = Some stmt
-        let bodyView = ReadOnlyView.ofArray body
-        let nameView = ReadOnlyView.ofArray name
-        let b1 = sqlite3_bind_int64 optStmt 1 userId
-        let b2 =
-            if b1 = 0 && bodyLen > 0 && bodyLen <= ReadOnlyView.length bodyView then
-                sqlite3_bind_blob optStmt 2 (Some bodyView) bodyLen
-            else 1
-        let rc1 = if b1 = 0 && b2 = 0 then sqlite3_step stmt else 1
-        let cur =
-            if rc1 = 100 then
-                let idCol = 0
-                let createdCol = 1
-                let id = sqlite3_column_int64 stmt idCol
-                let p0 = appendKey dst cap pos 123 "post"
-                let p0b = appendKey dst cap p0 123 "id"
-                let p1 = Json.appendInt64 dst cap p0b id
-                let p2 = appendKey dst cap p1 44 "body"
-                let p3 = Json.appendQuotedReadOnlyView dst cap p2 bodyView bodyLen
-                let p4 = appendKey dst cap p3 44 "created_at"
-                let createdText = sqlite3_column_text stmt createdCol
-                let createdLen = sqlite3_column_bytes stmt createdCol
-                let p5 =
-                    match createdText with
-                    | None -> -1
-                    | Some view -> Json.appendQuotedReadOnlyView dst cap p4 view createdLen
-                let p6 = appendKey dst cap p5 44 "author"
-                let p7 = Json.appendQuotedReadOnlyView dst cap p6 nameView nameLen
-                let p8 = appendKey dst cap p7 44 "like_count"
-                let p9 = Json.appendByte dst cap p8 48
-                let p10 = Json.appendByte dst cap p9 125
-                Json.appendByte dst cap p10 125
-            else -1
-        let rc2 = if rc1 = 100 then sqlite3_step stmt else 1
-        let rrc = sqlite3_reset stmt
-        let crc = sqlite3_clear_bindings stmt
-        if rc1 = 100 && rc2 = 101 && rrc = 0 && crc = 0 then cur else -1
-
-/// 200 when the post exists, 404 when it does not, 500 on error.
-let postExists (stmts: option<CHandle<sqlite3_stmt>> array) (postId: int) : int =
-    match Array.get stmts S_POST_EXISTS with
-    | None -> 500
-    | Some stmt ->
-        let optStmt: option<CHandle<sqlite3_stmt>> = Some stmt
-        let brc = sqlite3_bind_int64 optStmt 1 postId
-        let rc = if brc = 0 then sqlite3_step stmt else 1
-        let rrc = sqlite3_reset stmt
-        if brc <> 0 || rrc <> 0 then 500
-        elif rc = 100 then 200
-        elif rc = 101 then 404
-        else 500
-
-/// 201 when the like row was inserted, 200 when it already existed, 404 when the post does not exist.
-let like (stmts: option<CHandle<sqlite3_stmt>> array) (db: CHandle<sqlite3>) (userId: int) (postId: int) : int =
-    match Array.get stmts S_INSERT_LIKE with
-    | None -> 500
-    | Some stmt ->
-        let optStmt: option<CHandle<sqlite3_stmt>> = Some stmt
-        let b1 = sqlite3_bind_int64 optStmt 1 userId
-        let b2 = if b1 = 0 then sqlite3_bind_int64 optStmt 2 postId else 1
-        let rc = if b1 = 0 && b2 = 0 then sqlite3_step stmt else 1
-        let changed = if rc = 101 then sqlite3_changes64 db else 0
-        let rrc = sqlite3_reset stmt
-        if b1 <> 0 || b2 <> 0 || rc <> 101 || rrc <> 0 then 500
-        elif changed > 0 then 201
-        else postExists stmts postId
+        if b1 <> SQLITE_OK || b2 <> SQLITE_OK || rc <> SQLITE_DONE || rrc <> SQLITE_OK then
+            LikeOutcome.Error
+        elif changed > 0 then
+            LikeOutcome.Created
+        else
+            match btreePostExists bt postId with
+            | DbReadStatus.Found -> LikeOutcome.AlreadyLiked
+            | DbReadStatus.NotFound -> LikeOutcome.PostNotFound
+            | _ -> LikeOutcome.Error

@@ -1,5 +1,9 @@
-bin/
 build/
+bin/
 targets/
-test-results/
-ChallengeServer.resolved.fidproj
+.clef/
+*.o
+*.a
+*.mlir
+*.bc
+*.ll

@@ -1,271 +1,347 @@
-/// SHA-256, HMAC-SHA256, base64url decoding and constant-time comparison over `int array` byte buffers.
-/// `st` (136 words): K at 0..63, message schedule at 64..127, hash state at 128..135.
-/// `pads` (320 bytes): ipad 0..63, opad 64..127, key block 128..191, computed MAC 192..223, decoded signature 256..319.
+// Zone A (Pure Clef): Zero-copy streaming SHA-256, precomputed-midstate HMAC-SHA256,
+// canonical O(1) LUT base64url decoding, and constant-time comparison.
+// Zero host imports, zero SQLite imports, zero hot-path allocations.
 module ChallengeServer.Crypto
 
-let ST_LEN = 136
-let PADS_LEN = 320
-let P_OPAD = 64
-let P_KEY = 128
-let P_MAC = 192
-let P_SIG = 256
-let private WORD_MODULUS = 4294967296
-let private WORD_MASK = 4294967295
+open ChallengeServer.Domain
 
-let inline peek (a: int array) (i: int) : int =
-    if i >= 0 && i < Array.length a then Array.get a i else 0
+let literal WORK_LEN = 128
+let literal MASK32 = 4294967295
 
-let inline poke (a: int array) (i: int) (v: int) : unit =
-    if i >= 0 && i < Array.length a then Array.set a i v
+let rotr32 (x: int) (n: int) : int =
+    require (n > 0 && n < 32)
+    ((Bits.shrUnsigned x n) ||| (x <<< (32 - n))) &&& MASK32
 
-/// Ascending copy; safe for overlapping ranges when dstOff <= srcOff.
-let copy (src: int array) (srcOff: int) (dst: int array) (dstOff: int) (n: int) : unit =
-    let rec step (i: int) : unit =
-        if i < n then
-            poke dst (dstOff + i) (peek src (srcOff + i))
-            step (i + 1)
-    step 0
+let createCryptoTables () : CryptoTables =
+    let k : int array = Array.zeroCreate 64
+    let lut : int array = Array.zeroCreate 256
+    k.[0] <- 1116352408;  k.[1] <- 1899447441;  k.[2] <- 3049323471;  k.[3] <- 3921009573
+    k.[4] <- 961987163;   k.[5] <- 1508970993;  k.[6] <- 2453635748;  k.[7] <- 2870763221
+    k.[8] <- 3624381080;  k.[9] <- 310598401;   k.[10] <- 607225278;  k.[11] <- 1426881987
+    k.[12] <- 1925078388; k.[13] <- 2162078206; k.[14] <- 2614888103; k.[15] <- 3248222580
+    k.[16] <- 3835390401; k.[17] <- 4022224774; k.[18] <- 264347078;  k.[19] <- 604807628
+    k.[20] <- 770255983;  k.[21] <- 1249150122; k.[22] <- 1555081692; k.[23] <- 1996064986
+    k.[24] <- 2554220882; k.[25] <- 2821834349; k.[26] <- 2952996808; k.[27] <- 3210313671
+    k.[28] <- 3336571891; k.[29] <- 3584528711; k.[30] <- 113926993;  k.[31] <- 338241895
+    k.[32] <- 666307205;  k.[33] <- 773529912;  k.[34] <- 1294757372; k.[35] <- 1396182291
+    k.[36] <- 1695183700; k.[37] <- 1986661051; k.[38] <- 2177026350; k.[39] <- 2456956037
+    k.[40] <- 2730485921; k.[41] <- 2820302411; k.[42] <- 3259730800; k.[43] <- 3345764771
+    k.[44] <- 3516065817; k.[45] <- 3600352804; k.[46] <- 4094571909; k.[47] <- 275423344
+    k.[48] <- 430227734;  k.[49] <- 506948616;  k.[50] <- 659060556;  k.[51] <- 883997877
+    k.[52] <- 958139571;  k.[53] <- 1322822218; k.[54] <- 1537002063; k.[55] <- 1747873779
+    k.[56] <- 1955562222; k.[57] <- 2024104815; k.[58] <- 2227730452; k.[59] <- 2361852424
+    k.[60] <- 2428436474; k.[61] <- 2756734187; k.[62] <- 3204031479; k.[63] <- 3329325298
+    let mutable c = 0
+    while c < 256 do
+        invariant (0 <= c && c <= 256)
+        decreases (256 - c)
+        let v =
+            if c >= 65 && c <= 90 then c - 65
+            elif c >= 97 && c <= 122 then c - 71
+            elif c >= 48 && c <= 57 then c + 4
+            elif c = 45 then 62
+            elif c = 95 then 63
+            else -1
+        lut.[c] <- v
+        c <- c + 1
+    {
+        K = k
+        W = Array.zeroCreate 64
+        H = Array.zeroCreate 8
+        IpadMid = Array.zeroCreate 8
+        OpadMid = Array.zeroCreate 8
+        B64Lut = lut
+    }
 
-let inline xor (a: int) (b: int) : int = (a ||| b) - (a &&& b)
+let initIv (h: int array) : unit =
+    require (h.Length >= 8)
+    h.[0] <- 1779033703
+    h.[1] <- 3144134277
+    h.[2] <- 1013904242
+    h.[3] <- 2773480762
+    h.[4] <- 1359893119
+    h.[5] <- 2600822924
+    h.[6] <- 528734635
+    h.[7] <- 1541459225
 
-let inline m32 (x: int) : int = x % WORD_MODULUS
+/// Compresses one 64-byte SHA-256 block directly in place from octet buffer `blk[off..off+63]`.
+let compressBlock (ct: CryptoTables) (blk: int array) (off: int) : unit =
+    require (off >= 0 && off + 64 <= blk.Length)
+    let w = ct.W
+    let k = ct.K
+    let hArr = ct.H
+    if k.Length >= 64 && w.Length >= 64 && hArr.Length >= 8 then
+        let mutable t = 0
+        while t < 16 do
+            invariant (0 <= t && t <= 16)
+            decreases (16 - t)
+            let j = off + (t <<< 2)
+            w.[t] <-
+                (blk.[j] <<< 24)
+                ||| (blk.[j + 1] <<< 16)
+                ||| (blk.[j + 2] <<< 8)
+                ||| blk.[j + 3]
+            t <- t + 1
+        t <- 16
+        while t < 64 do
+            invariant (16 <= t && t <= 64)
+            decreases (64 - t)
+            let w15 = w.[t - 15]
+            let w2 = w.[t - 2]
+            let s0 = (rotr32 w15 7) ^^^ (rotr32 w15 18) ^^^ (Bits.shrUnsigned w15 3)
+            let s1 = (rotr32 w2 17) ^^^ (rotr32 w2 19) ^^^ (Bits.shrUnsigned w2 10)
+            w.[t] <- (w.[t - 16] + s0 + w.[t - 7] + s1) &&& MASK32
+            t <- t + 1
+        let mutable a = hArr.[0]
+        let mutable b = hArr.[1]
+        let mutable c = hArr.[2]
+        let mutable d = hArr.[3]
+        let mutable e = hArr.[4]
+        let mutable f = hArr.[5]
+        let mutable g = hArr.[6]
+        let mutable h = hArr.[7]
+        t <- 0
+        while t < 64 do
+            invariant (0 <= t && t <= 64)
+            decreases (64 - t)
+            let bigS1 = (rotr32 e 6) ^^^ (rotr32 e 11) ^^^ (rotr32 e 25)
+            let ch = (e &&& f) ^^^ ((e ^^^ MASK32) &&& g)
+            let t1 = (h + bigS1 + ch + k.[t] + w.[t]) &&& MASK32
+            let bigS0 = (rotr32 a 2) ^^^ (rotr32 a 13) ^^^ (rotr32 a 22)
+            let maj = (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
+            let t2 = (bigS0 + maj) &&& MASK32
+            h <- g
+            g <- f
+            f <- e
+            e <- (d + t1) &&& MASK32
+            d <- c
+            c <- b
+            b <- a
+            a <- (t1 + t2) &&& MASK32
+            t <- t + 1
+        hArr.[0] <- (hArr.[0] + a) &&& MASK32
+        hArr.[1] <- (hArr.[1] + b) &&& MASK32
+        hArr.[2] <- (hArr.[2] + c) &&& MASK32
+        hArr.[3] <- (hArr.[3] + d) &&& MASK32
+        hArr.[4] <- (hArr.[4] + e) &&& MASK32
+        hArr.[5] <- (hArr.[5] + f) &&& MASK32
+        hArr.[6] <- (hArr.[6] + g) &&& MASK32
+        hArr.[7] <- (hArr.[7] + h) &&& MASK32
 
-let inline rotr (x: int) (n: int) : int =
-    (x >>> n) ||| ((x <<< (32 - n)) % WORD_MODULUS)
+let writeDigest (hArr: int array) (out: int array) : unit =
+    require (hArr.Length >= 8 && out.Length >= 32)
+    let mutable j = 0
+    while j < 8 do
+        invariant (0 <= j && j <= 8)
+        decreases (8 - j)
+        let v = hArr.[j]
+        let p = j <<< 2
+        out.[p] <- (Bits.shrUnsigned v 24) &&& 255
+        out.[p + 1] <- (Bits.shrUnsigned v 16) &&& 255
+        out.[p + 2] <- (Bits.shrUnsigned v 8) &&& 255
+        out.[p + 3] <- v &&& 255
+        j <- j + 1
 
-let initConstants (st: int array) : unit =
-    poke st 0 1116352408
-    poke st 1 1899447441
-    poke st 2 3049323471
-    poke st 3 3921009573
-    poke st 4 961987163
-    poke st 5 1508970993
-    poke st 6 2453635748
-    poke st 7 2870763221
-    poke st 8 3624381080
-    poke st 9 310598401
-    poke st 10 607225278
-    poke st 11 1426881987
-    poke st 12 1925078388
-    poke st 13 2162078206
-    poke st 14 2614888103
-    poke st 15 3248222580
-    poke st 16 3835390401
-    poke st 17 4022224774
-    poke st 18 264347078
-    poke st 19 604807628
-    poke st 20 770255983
-    poke st 21 1249150122
-    poke st 22 1555081692
-    poke st 23 1996064986
-    poke st 24 2554220882
-    poke st 25 2821834349
-    poke st 26 2952996808
-    poke st 27 3210313671
-    poke st 28 3336571891
-    poke st 29 3584528711
-    poke st 30 113926993
-    poke st 31 338241895
-    poke st 32 666307205
-    poke st 33 773529912
-    poke st 34 1294757372
-    poke st 35 1396182291
-    poke st 36 1695183700
-    poke st 37 1986661051
-    poke st 38 2177026350
-    poke st 39 2456956037
-    poke st 40 2730485921
-    poke st 41 2820302411
-    poke st 42 3259730800
-    poke st 43 3345764771
-    poke st 44 3516065817
-    poke st 45 3600352804
-    poke st 46 4094571909
-    poke st 47 275423344
-    poke st 48 430227734
-    poke st 49 506948616
-    poke st 50 659060556
-    poke st 51 883997877
-    poke st 52 958139571
-    poke st 53 1322822218
-    poke st 54 1537002063
-    poke st 55 1747873779
-    poke st 56 1955562222
-    poke st 57 2024104815
-    poke st 58 2227730452
-    poke st 59 2361852424
-    poke st 60 2428436474
-    poke st 61 2756734187
-    poke st 62 3204031479
-    poke st 63 3329325298
-
-let initState (st: int array) : unit =
-    poke st 128 1779033703
-    poke st 129 3144134277
-    poke st 130 1013904242
-    poke st 131 2773480762
-    poke st 132 1359893119
-    poke st 133 2600822924
-    poke st 134 528734635
-    poke st 135 1541459225
-
-/// One SHA-256 compression over blk[off..off+64).
-let compress (st: int array) (blk: int array) (off: int) : unit =
-    let rec loadWords (t: int) : unit =
-        if t < 16 then
-            let j = off + t * 4
-            let v =
-                (peek blk j &&& 255) * 16777216
-                + (peek blk (j + 1) &&& 255) * 65536
-                + (peek blk (j + 2) &&& 255) * 256
-                + (peek blk (j + 3) &&& 255)
-            poke st (64 + t) v
-            loadWords (t + 1)
-    let rec expandWords (t: int) : unit =
-        if t < 64 then
-            let w15 = peek st (64 + t - 15)
-            let w2 = peek st (64 + t - 2)
-            let s0 = xor (xor (rotr w15 7) (rotr w15 18)) (w15 >>> 3)
-            let s1 = xor (xor (rotr w2 17) (rotr w2 19)) (w2 >>> 10)
-            poke st (64 + t) (m32 (peek st (64 + t - 16) + s0 + peek st (64 + t - 7) + s1))
-            expandWords (t + 1)
-    let rec rounds (t: int) (a: int) (b: int) (c: int) (d: int) (e: int) (f: int) (g: int) (h: int) : unit =
-        if t >= 64 then
-            poke st 128 (m32 (peek st 128 + a))
-            poke st 129 (m32 (peek st 129 + b))
-            poke st 130 (m32 (peek st 130 + c))
-            poke st 131 (m32 (peek st 131 + d))
-            poke st 132 (m32 (peek st 132 + e))
-            poke st 133 (m32 (peek st 133 + f))
-            poke st 134 (m32 (peek st 134 + g))
-            poke st 135 (m32 (peek st 135 + h))
-        else
-            let bigS1 = xor (xor (rotr e 6) (rotr e 11)) (rotr e 25)
-            let ch = xor (e &&& f) ((WORD_MASK - e) &&& g)
-            let t1 = m32 (h + bigS1 + ch + peek st t + peek st (64 + t))
-            let bigS0 = xor (xor (rotr a 2) (rotr a 13)) (rotr a 22)
-            let maj = (a &&& b) ||| (c &&& (a ||| b))
-            let t2 = m32 (bigS0 + maj)
-            rounds (t + 1) (m32 (t1 + t2)) a b c (m32 (d + t1)) e f g
-    loadWords 0
-    expandWords 16
-    rounds 0 (peek st 128) (peek st 129) (peek st 130) (peek st 131) (peek st 132) (peek st 133) (peek st 134) (peek st 135)
-
-/// Hashes data[0..len). Pads in place, so `data` needs ((len + 8) / 64 + 1) * 64 elements.
-/// Writes 32 digest bytes to out[outOff..outOff+32).
-let sha256 (st: int array) (data: int array) (len: int) (out: int array) (outOff: int) : bool =
-    let total = ((len + 8) / 64 + 1) * 64
-    if len < 0 || total > Array.length data then false
+/// Zero-copy streaming SHA-256 over `msg[off..off+len-1]`:
+/// Compresses all full 64-byte blocks directly from `msg`, copying only the final <64 tail bytes into `padBlk`.
+let sha256ZeroCopyFinalize (ct: CryptoTables) (padBlk: int array) (msg: int array) (off: int) (len: int) (prefixBytes: int) (out: int array) : bool =
+    require (padBlk.Length >= WORK_LEN && out.Length >= 32)
+    if len < 0 || off < 0 || off + len > msg.Length || ct.H.Length < 8 then false
     else
-        let rec zeroPad (i: int) : unit =
-            if i < total - 4 then
-                poke data i 0
-                zeroPad (i + 1)
-        let rec compressBlocks (off: int) : unit =
-            if off < total then
-                compress st data off
-                compressBlocks (off + 64)
-        let rec writeDigest (j: int) : unit =
-            if j < 8 then
-                let v = peek st (128 + j)
-                poke out (outOff + j * 4) ((v >>> 24) &&& 255)
-                poke out (outOff + j * 4 + 1) ((v >>> 16) &&& 255)
-                poke out (outOff + j * 4 + 2) ((v >>> 8) &&& 255)
-                poke out (outOff + j * 4 + 3) (v &&& 255)
-                writeDigest (j + 1)
-        poke data len 128
-        zeroPad (len + 1)
-        let bits = len * 8
-        poke data (total - 4) ((bits >>> 24) &&& 255)
-        poke data (total - 3) ((bits >>> 16) &&& 255)
-        poke data (total - 2) ((bits >>> 8) &&& 255)
-        poke data (total - 1) (bits &&& 255)
-        initState st
-        compressBlocks 0
-        writeDigest 0
-        true
-
-/// Derives the HMAC inner and outer pad blocks from the secret. Runs once at startup.
-let initKey (st: int array) (work: int array) (secret: int array) (secretLen: int) (pads: int array) : bool =
-    let rec clearKey (i: int) : unit =
-        if i < 64 then
-            poke pads (P_KEY + i) 0
-            clearKey (i + 1)
-    let rec fillPads (i: int) : unit =
-        if i < 64 then
-            let kb = peek pads (P_KEY + i) &&& 255
-            poke pads i (xor kb 54)
-            poke pads (P_OPAD + i) (xor kb 92)
-            fillPads (i + 1)
-    clearKey 0
-    let ok =
-        if secretLen <= 0 || Array.length pads < PADS_LEN then false
-        elif secretLen > 64 then
-            copy secret 0 work 0 secretLen
-            sha256 st work secretLen pads P_KEY
+        let blocks = len >>> 6
+        let mutable blkIdx = 0
+        while blkIdx < blocks do
+            invariant (0 <= blkIdx && blkIdx <= blocks)
+            decreases (blocks - blkIdx)
+            let curOff = off + (blkIdx <<< 6)
+            if curOff >= 0 && curOff + 64 <= msg.Length then
+                compressBlock ct msg curOff
+            blkIdx <- blkIdx + 1
+        let cur = off + (blocks <<< 6)
+        let rem = (off + len) - cur
+        if rem < 0 || rem >= 64 then false
         else
-            copy secret 0 pads P_KEY secretLen
+            let mutable i = 0
+            while i < rem do
+                invariant (0 <= i && i <= rem)
+                decreases (rem - i)
+                padBlk.[i] <- msg.[cur + i]
+                i <- i + 1
+            padBlk.[rem] <- 128
+            let totalPad = if rem < 56 then 64 else 128
+            let padLimit = totalPad - 8
+            let padStart = rem + 1
+            i <- padStart
+            if padStart <= padLimit then
+                while i < padLimit do
+                    invariant (padStart <= i && i <= padLimit)
+                    decreases (padLimit - i)
+                    padBlk.[i] <- 0
+                    i <- i + 1
+            let totalBits = (prefixBytes + len) <<< 3
+            padBlk.[totalPad - 8] <- (Bits.shrUnsigned totalBits 56) &&& 255
+            padBlk.[totalPad - 7] <- (Bits.shrUnsigned totalBits 48) &&& 255
+            padBlk.[totalPad - 6] <- (Bits.shrUnsigned totalBits 40) &&& 255
+            padBlk.[totalPad - 5] <- (Bits.shrUnsigned totalBits 32) &&& 255
+            padBlk.[totalPad - 4] <- (Bits.shrUnsigned totalBits 24) &&& 255
+            padBlk.[totalPad - 3] <- (Bits.shrUnsigned totalBits 16) &&& 255
+            padBlk.[totalPad - 2] <- (Bits.shrUnsigned totalBits 8) &&& 255
+            padBlk.[totalPad - 1] <- totalBits &&& 255
+            compressBlock ct padBlk 0
+            if totalPad = 128 then
+                compressBlock ct padBlk 64
+            writeDigest ct.H out
             true
-    fillPads 0
-    ok
 
-/// HMAC-SHA256 over msg[off..off+len). Result at pads[P_MAC..P_MAC+32).
-/// `work` needs 64 + len + 72 elements.
-let hmacSha256 (st: int array) (pads: int array) (work: int array) (msg: int array) (off: int) (len: int) : bool =
-    if len < 0 || 64 + len + 72 > Array.length work then false
+/// Precomputes HMAC-SHA256 `ipad` and `opad` SHA-256 midstates in `ct.IpadMid` and `ct.OpadMid`.
+let initHmacKey (ct: CryptoTables) (work: int array) (secret: int array) (secretLen: int) : bool =
+    require (work.Length >= WORK_LEN)
+    if secretLen <= 0 || secretLen > secret.Length || ct.H.Length < 8 || ct.IpadMid.Length < 8 || ct.OpadMid.Length < 8 then false
     else
-        copy pads 0 work 0 64
-        copy msg off work 64 len
-        let innerOk = sha256 st work (64 + len) pads P_MAC
-        copy pads P_OPAD work 0 64
-        copy pads P_MAC work 64 32
-        let outerOk = sha256 st work 96 pads P_MAC
-        innerOk && outerOk
+        let keyBlk : int array = Array.zeroCreate 64
+        let ok =
+            if secretLen > 64 then
+                initIv ct.H
+                sha256ZeroCopyFinalize ct work secret 0 secretLen 0 keyBlk
+            else
+                let mutable k = 0
+                while k < secretLen do
+                    invariant (0 <= k && k <= secretLen)
+                    decreases (secretLen - k)
+                    keyBlk.[k] <- secret.[k]
+                    k <- k + 1
+                true
+        if not ok then false
+        else
+            let pad : int array = Array.zeroCreate 64
+            let mutable i = 0
+            while i < 64 do
+                invariant (0 <= i && i <= 64)
+                decreases (64 - i)
+                pad.[i] <- (keyBlk.[i] ^^^ 54) &&& 255
+                i <- i + 1
+            initIv ct.H
+            compressBlock ct pad 0
+            i <- 0
+            while i < 8 do
+                invariant (0 <= i && i <= 8)
+                decreases (8 - i)
+                ct.IpadMid.[i] <- ct.H.[i]
+                i <- i + 1
+            i <- 0
+            while i < 64 do
+                invariant (0 <= i && i <= 64)
+                decreases (64 - i)
+                pad.[i] <- (keyBlk.[i] ^^^ 92) &&& 255
+                i <- i + 1
+            initIv ct.H
+            compressBlock ct pad 0
+            i <- 0
+            while i < 8 do
+                invariant (0 <= i && i <= 8)
+                decreases (8 - i)
+                ct.OpadMid.[i] <- ct.H.[i]
+                i <- i + 1
+            true
 
-let b64Value (c: int) : int =
-    if c >= 65 && c <= 90 then c - 65
-    elif c >= 97 && c <= 122 then c - 71
-    elif c >= 48 && c <= 57 then c + 4
-    elif c = 45 then 62
-    elif c = 95 then 63
-    else -1
-
-/// Decodes unpadded base64url src[off..off+len) into dst[dstOff..). Returns the byte count or -1.
-let b64urlDecode (src: int array) (off: int) (len: int) (dst: int array) (dstOff: int) (dstCap: int) : int =
-    let rem = len % 4
-    if len < 0 || rem = 1 then -1
+/// Zero-copy HMAC-SHA256 over `msg[off..off+len-1]` into `mac[0..31]` using precomputed midstates.
+let hmacSha256 (ct: CryptoTables) (work: int array) (msg: int array) (off: int) (len: int) (mac: int array) : bool =
+    require (work.Length >= WORK_LEN && mac.Length >= 32)
+    let h = ct.H
+    let ip = ct.IpadMid
+    let op = ct.OpadMid
+    if h.Length < 8 || ip.Length < 8 || op.Length < 8 then false
     else
-        let outLen = (len / 4) * 3 + (if rem = 2 then 1 elif rem = 3 then 2 else 0)
-        if outLen > dstCap || dstOff + outLen > Array.length dst then -1
+        h.[0] <- ip.[0]; h.[1] <- ip.[1]; h.[2] <- ip.[2]; h.[3] <- ip.[3]
+        h.[4] <- ip.[4]; h.[5] <- ip.[5]; h.[6] <- ip.[6]; h.[7] <- ip.[7]
+        if not (sha256ZeroCopyFinalize ct work msg off len 64 mac) then false
         else
-            let rec decodeLoop (i: int) (o: int) (acc: int) (bits: int) : int =
-                if i >= len then o
-                else
-                    let v = b64Value (peek src (off + i) &&& 255)
-                    if v < 0 then -1
-                    else
-                        let nextAcc = ((acc <<< 6) ||| v) &&& 16777215
-                        let nextBits = bits + 6
-                        if nextBits >= 8 then
-                            let remBits = nextBits - 8
-                            poke dst (dstOff + o) ((nextAcc >>> remBits) &&& 255)
-                            decodeLoop (i + 1) (o + 1) nextAcc remBits
-                        else
-                            decodeLoop (i + 1) o nextAcc nextBits
-            decodeLoop 0 0 0 0
+            h.[0] <- op.[0]; h.[1] <- op.[1]; h.[2] <- op.[2]; h.[3] <- op.[3]
+            h.[4] <- op.[4]; h.[5] <- op.[5]; h.[6] <- op.[6]; h.[7] <- op.[7]
+            let mutable i = 0
+            while i < 32 do
+                invariant (0 <= i && i <= 32)
+                decreases (32 - i)
+                work.[i] <- mac.[i]
+                i <- i + 1
+            work.[32] <- 128
+            i <- 33
+            while i < 62 do
+                invariant (33 <= i && i <= 62)
+                decreases (62 - i)
+                work.[i] <- 0
+                i <- i + 1
+            work.[62] <- 3
+            work.[63] <- 0
+            compressBlock ct work 0
+            writeDigest h mac
+            true
 
-/// Compares 32 bytes without an early exit.
-let equal32 (a: int array) (aOff: int) (b: int array) (bOff: int) : bool =
-    let rec step (i: int) (diff: int) : int =
-        if i >= 32 then diff
+/// Canonical 4-chars-to-3-bytes unpadded base64url decoder using O(1) `ct.B64Lut`.
+/// Rejects invalid characters and non-zero unused trailing bits.
+let b64urlDecodeLut (ct: CryptoTables) (src: int array) (off: int) (len: int) (dst: int array) (dstCap: int) : int =
+    let lut = ct.B64Lut
+    let rem = len &&& 3
+    if lut.Length < 256 || off < 0 || dstCap < 0 || dstCap > dst.Length || len < 0 || off + len > src.Length || rem = 1 then -1
+    else
+        let outLen = ((len >>> 2) * 3) + (if rem = 2 then 1 elif rem = 3 then 2 else 0)
+        if outLen > dstCap then -1
         else
-            let d = xor (peek a (aOff + i) &&& 255) (peek b (bOff + i) &&& 255)
-            step (i + 1) (diff ||| d)
-    step 0 0 = 0
+            let quads = len >>> 2
+            let mutable q = 0
+            let mutable o = 0
+            let mutable bad = 0
+            while q < quads do
+                invariant (0 <= q && q <= quads)
+                decreases (quads - q)
+                let i = off + (q <<< 2)
+                let v0 = lut.[src.[i]]
+                let v1 = lut.[src.[i + 1]]
+                let v2 = lut.[src.[i + 2]]
+                let v3 = lut.[src.[i + 3]]
+                bad <- bad ||| v0 ||| v1 ||| v2 ||| v3
+                let w = (v0 <<< 18) ||| (v1 <<< 12) ||| (v2 <<< 6) ||| v3
+                dst.[o] <- (w >>> 16) &&& 255
+                dst.[o + 1] <- (w >>> 8) &&& 255
+                dst.[o + 2] <- w &&& 255
+                q <- q + 1
+                o <- o + 3
+            let tail = off + (quads <<< 2)
+            if rem = 2 then
+                let v0 = lut.[src.[tail]]
+                let v1 = lut.[src.[tail + 1]]
+                bad <- bad ||| v0 ||| v1
+                if (v1 &&& 15) <> 0 then bad <- -1
+                dst.[o] <- ((v0 <<< 2) ||| (v1 >>> 4)) &&& 255
+                o <- o + 1
+            elif rem = 3 then
+                let v0 = lut.[src.[tail]]
+                let v1 = lut.[src.[tail + 1]]
+                let v2 = lut.[src.[tail + 2]]
+                bad <- bad ||| v0 ||| v1 ||| v2
+                if (v2 &&& 3) <> 0 then bad <- -1
+                dst.[o] <- ((v0 <<< 2) ||| (v1 >>> 4)) &&& 255
+                dst.[o + 1] <- ((v1 <<< 4) ||| (v2 >>> 2)) &&& 255
+                o <- o + 2
+            if bad < 0 then -1 else o
 
-/// tok[start..dot2) is the signing input; tok[dot2+1..endIdx) is the base64url signature.
-let verifyHs256 (st: int array) (pads: int array) (work: int array) (tok: int array) (start: int) (dot2: int) (endIdx: int) : bool =
-    let sigLen = b64urlDecode tok (dot2 + 1) (endIdx - dot2 - 1) pads P_SIG 64
-    if sigLen <> 32 then false
-    elif not (hmacSha256 st pads work tok start (dot2 - start)) then false
-    else equal32 pads P_MAC pads P_SIG
+/// Constant-time comparison of 32-byte digests `a[0..31]` and `b[0..31]`.
+let equal32 (a: int array) (b: int array) : bool =
+    require (a.Length >= 32 && b.Length >= 32)
+    let mutable i = 0
+    let mutable diff = 0
+    while i < 32 do
+        invariant (0 <= i && i <= 32)
+        decreases (32 - i)
+        diff <- diff ||| (a.[i] ^^^ b.[i])
+        i <- i + 1
+    diff = 0
+
+/// Verifies HS256 JWT signature: `tok[start..dot2-1]` is signing input, `tok[dot2+1..endIdx-1]` is base64url sig.
+let verifyHs256 (ct: CryptoTables) (work: int array) (mac: int array) (sigBuf: int array) (tok: int array) (start: int) (dot2: int) (endIdx: int) : bool =
+    if work.Length < WORK_LEN || mac.Length < 32 || sigBuf.Length < 64 || start < 0 || dot2 < start || endIdx <= dot2 || endIdx > tok.Length then false
+    else
+        let sigLen = b64urlDecodeLut ct tok (dot2 + 1) (endIdx - dot2 - 1) sigBuf 64
+        if sigLen <> 32 then false
+        elif not (hmacSha256 ct work tok start (dot2 - start) mac) then false
+        else equal32 mac sigBuf

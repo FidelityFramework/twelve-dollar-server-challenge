@@ -1,0 +1,296 @@
+// Zone B (Thin Host Seam): Linux x86_64 POSIX, raw syscall, atomic, and memory externs.
+// Zero .NET, zero C glue code, zero epoll/malloc hot-path cruft.
+module ChallengeServer.PosixHost
+
+// ---- Linux x86_64 syscall numbers ----
+
+let literal SYS_READ = 0
+let literal SYS_WRITE = 1
+let literal SYS_MMAP = 9
+let literal SYS_MUNMAP = 11
+let literal SYS_SETPRIORITY = 141
+let literal SYS_FADVISE64 = 221
+let literal SYS_EVENTFD2 = 290
+let literal SYS_IO_URING_SETUP = 425
+let literal SYS_IO_URING_ENTER = 426
+let literal SYS_IO_URING_REGISTER = 427
+
+// ---- Linux x86_64 ABI constants ----
+
+let literal AF_INET = 2
+let literal SOCK_STREAM = 1
+let literal SOCK_NONBLOCK = 2048
+let literal SOCK_CLOEXEC = 524288
+let literal SOL_SOCKET = 1
+let literal SO_REUSEADDR = 2
+let literal SO_REUSEPORT = 15
+let literal IPPROTO_TCP = 6
+let literal TCP_NODELAY = 1
+
+let literal MSG_DONTWAIT = 64
+let literal MSG_NOSIGNAL = 16384
+
+let literal PROT_READ = 1
+let literal PROT_WRITE = 2
+let literal MAP_SHARED = 1
+let literal MAP_PRIVATE = 2
+let literal MAP_ANONYMOUS = 32
+let literal MAP_POPULATE = 32768
+
+let literal O_RDONLY = 0
+let literal O_CLOEXEC = 524288
+let literal EFD_CLOEXEC = 524288
+let literal EFD_NONBLOCK = 2048
+let literal POSIX_FADV_DONTNEED = 4
+let literal PRIO_PROCESS = 0
+
+let literal SIGPIPE = 13
+let literal SIG_IGN = 1
+let literal RLIMIT_NOFILE = 7
+let literal EINTR = 4
+let literal EAGAIN = 11
+let literal EINVAL = 22
+let literal ENOBUFS = 105
+
+let literal CLOCK_REALTIME = 0
+let literal CLOCK_MONOTONIC = 1
+
+// ---- Pure LLVM IR zero-overhead pointer, atomic, memcpy & syscall stubs ----
+
+[<FidelityExtern("clef_rt", "__clef_buf_addr", Ret = Sint64)>]
+val bufAddr ([<Abi(Uint8)>] b: inref<int array>) : int
+
+[<FidelityExtern("clef_rt", "__clef_str_addr", Ret = Sint64)>]
+val strAddr ([<NullTerminated>] s: string) : int
+
+[<FidelityExtern("clef_rt", "__clef_i64_addr", Ret = Sint64)>]
+val i64Addr ([<Abi(Uint64)>] a: inref<int array>) : int
+
+[<FidelityExtern("clef_rt", "__clef_load_u8", Ret = Sint64)>]
+val loadU8 ([<Abi(Uint64)>] addr: int) : int
+
+[<FidelityExtern("clef_rt", "__clef_load_u16", Ret = Sint64)>]
+val loadU16 ([<Abi(Uint64)>] addr: int) : int
+
+[<FidelityExtern("clef_rt", "__clef_load_u32", Ret = Sint64)>]
+val loadU32 ([<Abi(Uint64)>] addr: int) : int
+
+[<FidelityExtern("clef_rt", "__clef_load_i32", Ret = Sint64)>]
+val loadI32 ([<Abi(Uint64)>] addr: int) : int
+
+[<FidelityExtern("clef_rt", "__clef_load_i64", Ret = Sint64)>]
+val loadI64 ([<Abi(Uint64)>] addr: int) : int
+
+[<FidelityExtern("clef_rt", "__clef_store_u8", Ret = Void)>]
+val storeU8 ([<Abi(Uint64)>] addr: int) ([<Abi(Uint64)>] v: int) : unit
+
+[<FidelityExtern("clef_rt", "__clef_store_u16", Ret = Void)>]
+val storeU16 ([<Abi(Uint64)>] addr: int) ([<Abi(Uint64)>] v: int) : unit
+
+[<FidelityExtern("clef_rt", "__clef_store_u32", Ret = Void)>]
+val storeU32 ([<Abi(Uint64)>] addr: int) ([<Abi(Uint64)>] v: int) : unit
+
+[<FidelityExtern("clef_rt", "__clef_store_i64", Ret = Void)>]
+val storeI64 ([<Abi(Uint64)>] addr: int) ([<Abi(Uint64)>] v: int) : unit
+
+[<FidelityExtern("clef_rt", "__clef_load_acq_u32", Ret = Sint64)>]
+val loadAcqU32 ([<Abi(Uint64)>] addr: int) : int
+
+[<FidelityExtern("clef_rt", "__clef_store_rel_u32", Ret = Void)>]
+val storeRelU32 ([<Abi(Uint64)>] addr: int) ([<Abi(Uint64)>] v: int) : unit
+
+[<FidelityExtern("clef_rt", "__clef_store_rel_u16", Ret = Void)>]
+val storeRelU16 ([<Abi(Uint64)>] addr: int) ([<Abi(Uint64)>] v: int) : unit
+
+[<FidelityExtern("clef_rt", "__clef_load_acq_i64", Ret = Sint64)>]
+val loadAcqI64 ([<Abi(Uint64)>] addr: int) : int
+
+[<FidelityExtern("clef_rt", "__clef_store_rel_i64", Ret = Void)>]
+val storeRelI64 ([<Abi(Uint64)>] addr: int) ([<Abi(Uint64)>] v: int) : unit
+
+[<FidelityExtern("clef_rt", "__clef_memcpy_raw", Ret = Void)>]
+val memcpyRaw ([<Abi(Uint64)>] dst: int) ([<Abi(Uint64)>] src: int) ([<Abi(Uint64)>] n: int) : unit
+
+[<FidelityExtern("clef_rt", "__clef_memset_raw", Ret = Void)>]
+val memsetRaw ([<Abi(Uint64)>] dst: int) ([<Abi(Uint64)>] v: int) ([<Abi(Uint64)>] n: int) : unit
+
+[<FidelityExtern("clef_rt", "__clef_syscall6", Ret = Sint64)>]
+val syscall6 ([<Abi(Uint64)>] nr: int) ([<Abi(Uint64)>] a1: int) ([<Abi(Uint64)>] a2: int) ([<Abi(Uint64)>] a3: int) ([<Abi(Uint64)>] a4: int) ([<Abi(Uint64)>] a5: int) ([<Abi(Uint64)>] a6: int) : int
+
+[<FidelityExtern("clef_rt", "__clef_spawn_checkpointer", Ret = Sint32)>]
+val spawnCheckpointerThread ([<Abi(Uint64)>] ctxAddr: int) : int
+
+// ---- Minimal libc startup & socket-setup externs ----
+
+[<FidelityExtern("c", "memcpy", Ret = Sint64)>]
+val c_memcpy_from_ptr ([<Abi(Uint8)>] dst: outref<int array>) ([<Abi(Uint64)>] srcPtr: int) ([<Abi(Uint64)>] n: int) : int
+
+[<FidelityExtern("c", "strlen", Ret = Sint64)>]
+val c_strlen_ptr ([<Abi(Uint64)>] sPtr: int) : int
+
+[<FidelityExtern("c", "getenv", Ret = Sint64)>]
+val c_getenv ([<NullTerminated>] name: string) : int
+
+[<FidelityExtern("c", "clock_gettime", Ret = Sint32)>]
+val c_clock_gettime ([<Abi(Sint32)>] clockId: int) ([<Abi(Uint64)>] ts: outref<int array>) : int
+
+[<FidelityExtern("c", "signal", Ret = Sint64)>]
+val c_signal ([<Abi(Sint32)>] signum: int) ([<Abi(Uint64)>] handler: int) : int
+
+[<FidelityExtern("c", "getrlimit", Ret = Sint32)>]
+val c_getrlimit ([<Abi(Sint32)>] resource: int) ([<Abi(Uint64)>] rlim: outref<int array>) : int
+
+[<FidelityExtern("c", "setrlimit", Ret = Sint32)>]
+val c_setrlimit ([<Abi(Sint32)>] resource: int) ([<Abi(Uint64)>] rlim: inref<int array>) : int
+
+[<FidelityExtern("c", "open", Ret = Sint32)>]
+val c_open_ptr ([<Abi(Uint64)>] pathPtr: int) ([<Abi(Sint32)>] flags: int) ([<Abi(Sint32)>] mode: int) : int
+
+[<FidelityExtern("c", "socket", Ret = Sint32)>]
+val c_socket ([<Abi(Sint32)>] domain: int) ([<Abi(Sint32)>] sockType: int) ([<Abi(Sint32)>] protocol: int) : int
+
+[<FidelityExtern("c", "setsockopt", Ret = Sint32)>]
+val c_setsockopt ([<Abi(Sint32)>] fd: int) ([<Abi(Sint32)>] level: int) ([<Abi(Sint32)>] optname: int) ([<Abi(Uint8)>] optval: inref<int array>) ([<Abi(Uint32)>] optlen: int) : int
+
+[<FidelityExtern("c", "bind", Ret = Sint32)>]
+val c_bind ([<Abi(Sint32)>] fd: int) ([<Abi(Uint8)>] addr: inref<int array>) ([<Abi(Uint32)>] addrlen: int) : int
+
+[<FidelityExtern("c", "listen", Ret = Sint32)>]
+val c_listen ([<Abi(Sint32)>] fd: int) ([<Abi(Sint32)>] backlog: int) : int
+
+[<FidelityExtern("c", "close", Ret = Sint32)>]
+val c_close ([<Abi(Sint32)>] fd: int) : int
+
+// ---- Direct Linux syscall wrappers ----
+
+let sysMmap (addr: int) (len: int) (prot: int) (flags: int) (fd: int) (off: int) : int =
+    syscall6 SYS_MMAP addr len prot flags fd off
+
+let sysMunmap (addr: int) (len: int) : int =
+    syscall6 SYS_MUNMAP addr len 0 0 0 0
+
+let sysEventfd2 (initVal: int) (flags: int) : int =
+    syscall6 SYS_EVENTFD2 initVal flags 0 0 0 0
+
+let sysFadviseDontneed (fd: int) : int =
+    syscall6 SYS_FADVISE64 fd 0 0 POSIX_FADV_DONTNEED 0 0
+
+let sysSetPriorityNice (niceVal: int) : int =
+    syscall6 SYS_SETPRIORITY PRIO_PROCESS 0 niceVal 0 0 0
+
+let sysReadRaw (fd: int) (bufPtr: int) (len: int) : int =
+    syscall6 SYS_READ fd bufPtr len 0 0 0
+
+let sysWriteRaw (fd: int) (bufPtr: int) (len: int) : int =
+    syscall6 SYS_WRITE fd bufPtr len 0 0 0
+
+// ---- Host helpers ----
+
+let writeU32LE (b: int array) (off: int) (v: int) : unit =
+    if off >= 0 && off + 4 <= b.Length then
+        b.[off] <- v &&& 255
+        b.[off + 1] <- (v >>> 8) &&& 255
+        b.[off + 2] <- (v >>> 16) &&& 255
+        b.[off + 3] <- (v >>> 24) &&& 255
+
+let ignoreSigpipe () : unit =
+    let _ = c_signal SIGPIPE SIG_IGN
+    ()
+
+let raiseNoFileLimit () : int =
+    let rlim : int array = Array.zeroCreate 2
+    let rc = c_getrlimit RLIMIT_NOFILE rlim
+    if rc = 0 then
+        if rlim.[0] < rlim.[1] then
+            rlim.[0] <- rlim.[1]
+            let _ = c_setrlimit RLIMIT_NOFILE rlim
+            ()
+        rlim.[0]
+    else 65535
+
+let wallTimeSecondsInto (ts: int array) : int =
+    if ts.Length < 2 then 0
+    else
+        let _ = c_clock_gettime CLOCK_REALTIME ts
+        ts.[0]
+
+let monotonicSecondsInto (ts: int array) : int =
+    if ts.Length < 2 then 0
+    else
+        let _ = c_clock_gettime CLOCK_MONOTONIC ts
+        ts.[0]
+
+let copyEnvBytes (name: string) (dst: int array) : int =
+    let p = c_getenv name
+    if p = 0 then -1
+    else
+        let n = c_strlen_ptr p
+        if n <= 0 || n > dst.Length then -1
+        else
+            let _ = c_memcpy_from_ptr dst p n
+            n
+
+let envInt (name: string) (defaultVal: int) : int =
+    let buf : int array = Array.zeroCreate 24
+    let n = copyEnvBytes name buf
+    if n <= 0 || n > 12 then defaultVal
+    else
+        let mutable i = 0
+        let mutable v = 0
+        let mutable ok = true
+        while i < n && ok do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            let d = buf.[i] - 48
+            if d < 0 || d > 9 then ok <- false
+            else v <- v * 10 + d
+            i <- i + 1
+        if ok then v else defaultVal
+
+let envPort (defaultPort: int) : int =
+    let v = envInt "PORT" defaultPort
+    if v >= 1 && v <= 65535 then v else defaultPort
+
+let buildSockaddrIn (port: int) (addr: int array) : unit =
+    require (addr.Length >= 16)
+    let mutable z = 0
+    while z < 16 do
+        invariant (0 <= z && z <= 16)
+        decreases (16 - z)
+        addr.[z] <- 0
+        z <- z + 1
+    addr.[0] <- AF_INET &&& 255
+    addr.[1] <- 0
+    addr.[2] <- (port >>> 8) &&& 255
+    addr.[3] <- port &&& 255
+    let hostBuf : int array = Array.zeroCreate 64
+    let n = copyEnvBytes "HOST" hostBuf
+    if n > 0 then
+        let octets : int array = Array.zeroCreate 4
+        let mutable i = 0
+        let mutable part = 0
+        let mutable acc = 0
+        let mutable digits = 0
+        let mutable ok = true
+        while i < n && ok do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            let b = hostBuf.[i]
+            if b >= 48 && b <= 57 then
+                acc <- acc * 10 + (b - 48)
+                digits <- digits + 1
+                if acc > 255 || digits > 3 then ok <- false
+            elif b = 46 && digits > 0 && part < 3 then
+                octets.[part] <- acc &&& 255
+                part <- part + 1
+                acc <- 0
+                digits <- 0
+            else
+                ok <- false
+            i <- i + 1
+        if ok && part = 3 && digits > 0 then
+            octets.[3] <- acc &&& 255
+            addr.[4] <- octets.[0] &&& 255
+            addr.[5] <- octets.[1] &&& 255
+            addr.[6] <- octets.[2] &&& 255
+            addr.[7] <- octets.[3] &&& 255
