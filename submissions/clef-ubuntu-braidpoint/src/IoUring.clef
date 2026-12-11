@@ -135,9 +135,9 @@ let txArenaBeginResponse (arena: TxArenaState) (hdrReserve: int) : int =
     else
         let mutable found = -1
         let mutable k = 1
-        while k <= TX_SLAB_COUNT && found < 0 do
-            invariant (1 <= k && k <= TX_SLAB_COUNT + 1)
-            decreases (TX_SLAB_COUNT + 1 - k)
+        while k < TX_SLAB_COUNT && found < 0 do
+            invariant (1 <= k && k <= TX_SLAB_COUNT)
+            decreases (TX_SLAB_COUNT - k)
             let cand = (cur + k) &&& (TX_SLAB_COUNT - 1)
             if arena.SlabRef.[cand] = 0 then
                 arena.SlabCursor.[cand] <- 0
