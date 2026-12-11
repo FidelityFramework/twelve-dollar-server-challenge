@@ -1,7 +1,7 @@
 // Zone B (Thin Host Seam): Off-loop nice-5 PASSIVE WAL checkpointer thread.
 // - Retries safely on -EINTR so signals never strand CK_BUSY = 1.
 // - Never commits on its own connection so the reactor's SQLite page cache is never invalidated.
-// - Supports clean eventfd draining, frame-water inspection, and graceful shutdown.
+// - Clean CK_EXITED atomic shutdown handshake: never closes eventfds while checkpointer thread is alive.
 module ChallengeServer.Checkpointer
 
 open Fidelity.SQLite.Types
@@ -10,7 +10,7 @@ open ChallengeServer.PosixHost
 
 let literal SQLITE_CHECKPOINT_PASSIVE = 0
 
-// Shared atomic 64-bit word offsets inside CheckpointerState.Ctx (8 words)
+// Shared atomic 64-bit word offsets inside CheckpointerState.Ctx (9 words)
 let literal CK_PATH_PTR = 0
 let literal CK_WAKE_EFD = 1
 let literal CK_DONE_EFD = 2
@@ -19,7 +19,8 @@ let literal CK_BUSY = 4
 let literal CK_LOG_FRAMES = 5
 let literal CK_CKPT_FRAMES = 6
 let literal CK_FAILED = 7
-let literal CK_LEN = 8
+let literal CK_EXITED = 8
+let literal CK_LEN = 9
 
 type CheckpointerState = {
     Ctx: int array
@@ -48,6 +49,7 @@ let checkpointerThreadMain (ctxAddr: int) : int =
                 ()
             storeRelI64 (ctxAddr + CK_FAILED * 8) 1
             storeRelI64 (ctxAddr + CK_BUSY * 8) 0
+            storeRelI64 (ctxAddr + CK_EXITED * 8) 1
             -1
         else
             let _ = sqlite3_exec ckDb "PRAGMA cache_size=-8192" 0 0 0
@@ -74,11 +76,15 @@ let checkpointerThreadMain (ctxAddr: int) : int =
                     storeRelI64 (ctxAddr + CK_LOG_FRAMES * 8) logF
                     storeRelI64 (ctxAddr + CK_CKPT_FRAMES * 8) ckF
                     storeRelI64 (ctxAddr + CK_BUSY * 8) 0
-                    let doneVal = if logF > 0 && ckF >= logF then 2 else 1
-                    storeI64 scAddr doneVal
-                    let _ = sysWriteRaw doneEfd scAddr 8
-                    ()
+                    if loadAcqI64 (ctxAddr + CK_STOP * 8) <> 0 then
+                        running <- false
+                    else
+                        let doneVal = if logF > 0 && ckF >= logF then 2 else 1
+                        storeI64 scAddr doneVal
+                        let _ = sysWriteRaw doneEfd scAddr 8
+                        ()
             let _ = sqlite3_close_v2 ckDb
+            storeRelI64 (ctxAddr + CK_EXITED * 8) 1
             0
 
 let startCheckpointer (pathPtr: int) : CheckpointerState =
@@ -99,6 +105,8 @@ let startCheckpointer (pathPtr: int) : CheckpointerState =
         ctx.[CK_BUSY] <- 0
         ctx.[CK_LOG_FRAMES] <- 0
         ctx.[CK_CKPT_FRAMES] <- 0
+        ctx.[CK_FAILED] <- 0
+        ctx.[CK_EXITED] <- 0
         // Keep checkpointerThreadMain live for Clef's reachability pass without invoking it on the main thread
         let rc =
             if ctxAddr = 0 then checkpointerThreadMain 0
@@ -143,11 +151,13 @@ let triggerCheckpointer (ck: CheckpointerState) : unit =
             ()
 
 let checkpointerUncheckpointedFrames (ck: CheckpointerState) : int =
+    ensure fun r -> r >= 0
     if not ck.Active then 0
     else
         let logF = loadAcqI64 (ck.CtxAddr + CK_LOG_FRAMES * 8)
         let ckF = loadAcqI64 (ck.CtxAddr + CK_CKPT_FRAMES * 8)
-        if logF > ckF then logF - ckF else 0
+        let diff = logF - ckF
+        if diff > 0 then diff else 0
 
 let checkpointerIsBusy (ck: CheckpointerState) : bool =
     ck.Active && loadAcqI64 (ck.CtxAddr + CK_BUSY * 8) <> 0
@@ -155,15 +165,22 @@ let checkpointerIsBusy (ck: CheckpointerState) : bool =
 let checkpointerFailed (ck: CheckpointerState) : bool =
     ck.Active && loadAcqI64 (ck.CtxAddr + CK_FAILED * 8) <> 0
 
+/// Signals shutdown and waits for `CK_EXITED = 1` before closing eventfds (prevents FD-close / UAF race).
 let stopCheckpointer (ck: CheckpointerState) : unit =
     if ck.Active then
         storeRelI64 (ck.CtxAddr + CK_STOP * 8) 1
         ck.WakeBuf.[0] <- 1
         let _ = sysWriteRaw ck.Ctx.[CK_WAKE_EFD] ck.WakeBufAddr 8
-        if ck.Ctx.[CK_DONE_EFD] >= 0 then
-            let _ = c_close ck.Ctx.[CK_DONE_EFD]
-            ck.Ctx.[CK_DONE_EFD] <- -1
-        if ck.Ctx.[CK_WAKE_EFD] >= 0 then
-            let _ = c_close ck.Ctx.[CK_WAKE_EFD]
-            ck.Ctx.[CK_WAKE_EFD] <- -1
+        let mutable spins = 0
+        while loadAcqI64 (ck.CtxAddr + CK_EXITED * 8) = 0 && spins < 1000000 do
+            invariant (0 <= spins && spins <= 1000000)
+            decreases (1000000 - spins)
+            spins <- spins + 1
+        if loadAcqI64 (ck.CtxAddr + CK_EXITED * 8) <> 0 then
+            if ck.Ctx.[CK_DONE_EFD] >= 0 then
+                let _ = c_close ck.Ctx.[CK_DONE_EFD]
+                ck.Ctx.[CK_DONE_EFD] <- -1
+            if ck.Ctx.[CK_WAKE_EFD] >= 0 then
+                let _ = c_close ck.Ctx.[CK_WAKE_EFD]
+                ck.Ctx.[CK_WAKE_EFD] <- -1
         ck.Active <- false

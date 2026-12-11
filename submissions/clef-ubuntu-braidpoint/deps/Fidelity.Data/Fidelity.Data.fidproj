@@ -1,0 +1,16 @@
+[package]
+name = "Fidelity.Data"
+version = "0.6.0"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[build]
+output_kind = "library"
+sources = [
+    "SpanScanner.clef",
+    "Json.clef"
+]

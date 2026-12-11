@@ -1,16 +1,14 @@
 // Zone B (Multi-Ring io_uring Reactor): Pure-Clef 5-stage dataflow reactor over Linux io_uring.
-//   - Lazy multi-ring (up to 8 rings x 65,535 direct fixed sockets = 524,280 concurrent VUs)
-//   - 8x SO_REUSEPORT listeners with inherited TCP_NODELAY (zero per-connection setsockopt)
-//   - Zero-copy PBUF_RING backed directly by Clef octet `rxPool` (full AVX-512VL/BW SIMD parsing)
-//   - Zero-copy 16x1 MiB refcounted TX arena backed by `txArena` + zero-malloc 256x32 KiB reassembly pool
-//   - Strict Read-Before-Write batch phase separation (Rule 6) with FIFO pipelining & SHUT_WR write safety
-//   - Zero libc malloc/realloc/free anywhere in the hot reactor loop
+//   - Arena-backed CacheLine-aligned StructOfArrays (PipePoolSoA, WriteQueueSoA, HeldSendSoA) + Fidelity.Data.Json
+//   - Verified BitPacked connection tables (ConnMetaPacked, ConnSendPacked, ConnPendPacked, ConnPipePacked, EnobufsEntry)
+//   - Contiguous pipelined TX batch coalescing (16 pipelined responses -> 1 single IORING_OP_SEND)
+//   - Single-syscall submit+wait on Ring 0 steady state
+//   - Isolated per-item error handling in Phase-2 group commit
 module ChallengeServer.Main
 
 open ChallengeServer.Domain
 open ChallengeServer.UtcClock
 open ChallengeServer.Crypto
-open ChallengeServer.Json
 open ChallengeServer.Http
 open ChallengeServer.PosixHost
 open ChallengeServer.Checkpointer
@@ -19,13 +17,9 @@ open ChallengeServer.Database
 open ChallengeServer.IoUring
 
 let literal MAX_PEND = 28672
-let literal REASM_SLOT_COUNT = 256
-let literal REASM_SLOT_SIZE = 32768
-let literal REASM_POOL_CAP = 8388608      // 256 * 32 KiB pre-allocated reassembly pool (zero malloc!)
 let literal MAX_CQES_PER_PASS = 16384
 let literal MAX_WRITE_BATCH = 4096
-let literal WRITE_BODY_SLAB_CAP = 2097152 // 2 MiB transient write payload slab (O(1) reset per pass)
-let literal PIPE_POOL_CAP = 32768         // pre-allocated pipelined-send node pool (zero malloc!)
+let literal PIPE_POOL_CAP = 16384
 let literal ENOBUFS_Q_CAP = 16384
 
 type ReactorState = {
@@ -36,103 +30,83 @@ type ReactorState = {
     Bt: BTreeState
     Ckpt: CheckpointerState
     Clock: UtcClockState
-    Crypto: CryptoTables
+    Crypto: CryptoState
+    Json: JsonScratch
     Frame: RequestFrame
     Claims: AuthClaims
-    KMeta: DecodedStrMeta
     Rings: RingPool
     Arena: TxArenaState
     TsBuf: int array
     FeedIds: int array
     FeedLikes: int array
-    // Flat SoA per-connection tables (40 bytes/slot across TOTAL_CONN_SLOTS)
-    ConnMeta: int array       // [0..15] gen, [16..23] ConnFlags, [24..31] sendSlab, [32] sendInFlight
-    ConnSend: int array       // [0..31] sendOff in txArena, [32..63] sendRem
-    ConnPendSlot: int array   // 1-based index into reasmPool (0 = none)
-    ConnPendLen: int array
-    ConnPipe: int array       // [0..31] head (1-based, 0=empty), [32..63] tail (1-based)
-    // Pre-allocated O(1) free-list for partial/fragmented >2 KiB request reassembly (zero malloc!)
+    // Verified BitPacked per-connection tables (32 bytes/slot across TOTAL_CONN_SLOTS)
+    ConnMeta: ConnMetaPacked array
+    ConnSend: ConnSendPacked array
+    ConnPend: ConnPendPacked array
+    ConnPipe: ConnPipePacked array
+    // O(1) free-list for partial/fragmented >2 KiB request reassembly
     ReasmNext: int array
     mutable ReasmFreeHead: int
-    // Pre-allocated O(1) free-list for pipelined sends (zero malloc!)
-    PipeNext: int array
-    PipeOff: int array
-    PipeLen: int array
-    PipeSlab: int array
+    // RFC 0007 Arena-backed CacheLine-aligned StructOfArrays pools (with verified View.disjoint invariants!)
+    PipePool: PipePoolSoA
     mutable PipeFreeHead: int
-    // Pass-local Phase-2 Write Queue + Held-Send arrays (zero malloc!)
-    WriteConn: int array
-    WriteGen: int array
-    WriteKind: int array      // 0 = CreatePost, 1 = LikePost
-    WriteKeep: int array
-    WriteUserId: int array
-    WritePostId: int array
-    WriteBodyOff: int array
-    WriteBodyLen: int array
-    WriteNameOff: int array
-    WriteNameLen: int array
-    HeldConn: int array
-    HeldGen: int array
-    HeldOff: int array
-    HeldLen: int array
-    HeldSlab: int array
-    HeldClose: int array
-    // Generation-tagged ENOBUFS FIFO ring buffer ([0..31] ci, [32..47] gen)
-    EnobufsQ: int array
+    WriteQ: WriteQueueSoA
+    WriteSlice2: int array   // packed (nameOff, nameLen) for CreatePost
+    Held: HeldSendSoA
+    // Generation-tagged BitPacked ENOBUFS FIFO ring buffer
+    EnobufsQ: EnobufsEntry array
     mutable EnobufsHead: int
     mutable EnobufsTail: int
     mutable WriteCount: int
     mutable WriteBodyPos: int
     mutable WalCommits: int
+    mutable PassNowSec: int
     mutable CkptFallbackApplied: bool
 }
 
-// ---- Connection SoA bit-packing helpers using canonical ConnFlags ----
+// ---- Verified BitPacked Connection Helpers ----
 
 let connIdx (r: int) (slot: int) : int = (r <<< 16) ||| (slot &&& 65535)
-let connGen (m: int) : int = m &&& 65535
-let connFlags (m: int) : int = (Bits.shrUnsigned m 16) &&& 255
-let connSlab (m: int) : int = (Bits.shrUnsigned m 24) &&& 255
-let connInFlight (m: int) : bool = ((Bits.shrUnsigned m 32) &&& 1) <> 0
-let connHasFlag (m: int) (f: ConnFlags) : bool = ((Bits.shrUnsigned m 16) &&& (int f)) <> 0
 
-let packConnMeta (gen: int) (flags: int) (slab: int) (inFlight: bool) : int =
-    (gen &&& 65535)
-    ||| ((flags &&& 255) <<< 16)
-    ||| ((slab &&& 255) <<< 24)
-    ||| (if inFlight then (1 <<< 32) else 0)
+let metaHasFlag (m: ConnMetaPacked) (f: ConnFlags) : bool =
+    (m.Flags &&& (int f)) <> 0
 
-let setConnFlags (st: ReactorState) (ci: int) (flags: int) : unit =
-    let m = st.ConnMeta.[ci]
-    st.ConnMeta.[ci] <- packConnMeta (connGen m) flags (connSlab m) (connInFlight m)
+let mkConnMeta (gen: int) (flags: int) (slab: int) (inFlight: bool) : ConnMetaPacked =
+    {
+        Gen = gen &&& 65535
+        Flags = flags &&& 255
+        Slab = slab &&& 255
+        InFlight = inFlight
+    }
 
 let addConnFlag (st: ReactorState) (ci: int) (f: ConnFlags) : unit =
     let m = st.ConnMeta.[ci]
-    setConnFlags st ci (connFlags m ||| (int f))
+    st.ConnMeta.[ci] <- mkConnMeta m.Gen (m.Flags ||| (int f)) m.Slab m.InFlight
 
 let clearConnFlag (st: ReactorState) (ci: int) (f: ConnFlags) : unit =
     let m = st.ConnMeta.[ci]
-    setConnFlags st ci (connFlags m &&& (~~~(int f)))
+    st.ConnMeta.[ci] <- mkConnMeta m.Gen (m.Flags &&& (~~~(int f))) m.Slab m.InFlight
 
 let setConnSendActive (st: ReactorState) (ci: int) (off: int) (rem: int) (slab: int) : unit =
     let m = st.ConnMeta.[ci]
-    st.ConnMeta.[ci] <- packConnMeta (connGen m) (connFlags m) slab true
-    st.ConnSend.[ci] <- (off &&& 4294967295) ||| (rem <<< 32)
+    st.ConnMeta.[ci] <- mkConnMeta m.Gen m.Flags slab true
+    if off >= 0 && off <= 16777215 && rem >= 0 && rem <= 16777215 then
+        st.ConnSend.[ci] <- { Off = off; Rem = rem }
 
 let clearConnSendActive (st: ReactorState) (ci: int) : unit =
     let m = st.ConnMeta.[ci]
-    st.ConnMeta.[ci] <- packConnMeta (connGen m) (connFlags m) 0 false
-    st.ConnSend.[ci] <- 0
+    st.ConnMeta.[ci] <- mkConnMeta m.Gen m.Flags 0 false
+    st.ConnSend.[ci] <- { Off = 0; Rem = 0 }
 
-// ---- O(1) pre-allocated Reassembly Pool (replaces c_malloc/c_realloc/c_free completely!) ----
+let setConnPend (st: ReactorState) (ci: int) (slot: int) (len: int) : unit =
+    if slot >= 0 && slot <= 255 && len >= 0 && len <= 65535 then
+        st.ConnPend.[ci] <- { Slot = slot; Len = len }
+
+// ---- O(1) pre-allocated Reassembly Pool (inside workPool at REASM_POOL_OFF) ----
 
 let initReasmPool (st: ReactorState) : unit =
-    let mutable i = 1
-    while i <= REASM_SLOT_COUNT do
-        invariant (1 <= i && i <= REASM_SLOT_COUNT + 1)
-        decreases (REASM_SLOT_COUNT + 1 - i)
+    for i in 1 .. REASM_SLOT_COUNT do
         st.ReasmNext.[i] <- if i < REASM_SLOT_COUNT then i + 1 else 0
-        i <- i + 1
     st.ReasmFreeHead <- 1
 
 let allocReasmSlot (st: ReactorState) : int =
@@ -149,58 +123,53 @@ let freeReasmSlot (st: ReactorState) (s: int) : unit =
         st.ReasmFreeHead <- s
 
 let releaseConnPend (st: ReactorState) (ci: int) : unit =
-    let s = st.ConnPendSlot.[ci]
+    let s = st.ConnPend.[ci].Slot
     if s > 0 then
         freeReasmSlot st s
-        st.ConnPendSlot.[ci] <- 0
-    st.ConnPendLen.[ci] <- 0
+    st.ConnPend.[ci] <- { Slot = 0; Len = 0 }
 
-// ---- O(1) pipelined-send pool helpers ----
+// ---- O(1) Arena-backed PipePoolSoA helpers ----
 
 let initPipePool (st: ReactorState) : unit =
-    let mutable i = 1
-    while i < PIPE_POOL_CAP do
-        invariant (1 <= i && i <= PIPE_POOL_CAP)
-        decreases (PIPE_POOL_CAP - i)
-        st.PipeNext.[i] <- i + 1
-        i <- i + 1
-    st.PipeNext.[PIPE_POOL_CAP - 1] <- 0
+    for i in 1 .. PIPE_POOL_CAP - 2 do
+        st.PipePool.Next.[i] <- i + 1
+    st.PipePool.Next.[PIPE_POOL_CAP - 1] <- 0
     st.PipeFreeHead <- 1
 
 let allocPipeNode (st: ReactorState) (off: int) (len: int) (slab: int) : int =
     let idx = st.PipeFreeHead
-    if idx <= 0 then 0
+    if idx <= 0 || idx >= st.PipePool.Next.Length then 0
     else
-        st.PipeFreeHead <- st.PipeNext.[idx]
-        st.PipeNext.[idx] <- 0
-        st.PipeOff.[idx] <- off
-        st.PipeLen.[idx] <- len
-        st.PipeSlab.[idx] <- slab
+        st.PipeFreeHead <- st.PipePool.Next.[idx]
+        st.PipePool.Next.[idx] <- 0
+        st.PipePool.Off.[idx] <- off
+        st.PipePool.Len.[idx] <- len
+        st.PipePool.Slab.[idx] <- slab
         idx
 
 let freePipeNode (st: ReactorState) (idx: int) : unit =
-    if idx > 0 && idx < PIPE_POOL_CAP then
-        st.PipeNext.[idx] <- st.PipeFreeHead
+    if idx > 0 && idx < st.PipePool.Next.Length then
+        st.PipePool.Next.[idx] <- st.PipeFreeHead
         st.PipeFreeHead <- idx
 
 let drainConnPipeUnref (st: ReactorState) (ci: int) : unit =
-    let mutable cur = st.ConnPipe.[ci] &&& 4294967295
-    st.ConnPipe.[ci] <- 0
-    while cur > 0 && cur < PIPE_POOL_CAP do
-        let next = st.PipeNext.[cur]
-        txArenaUnref st.Arena st.PipeSlab.[cur]
+    let mutable cur = st.ConnPipe.[ci].Head
+    st.ConnPipe.[ci] <- { Head = 0; Tail = 0 }
+    while cur > 0 && cur < st.PipePool.Next.Length do
+        let next = st.PipePool.Next.[cur]
+        txArenaUnref st.Arena st.PipePool.Slab.[cur]
         freePipeNode st cur
         cur <- next
 
-// ---- Safe direct-slot close (generation bump + linked SHUTDOWN->CLOSE, respects WritePending!) ----
+// ---- Safe direct-slot close (generation bump + linked SHUTDOWN->CLOSE, respects WritePending) ----
 
 let closeSlot (st: ReactorState) (r: int) (slot: int) : unit =
     let ci = connIdx r slot
     let m = st.ConnMeta.[ci]
-    if not (connHasFlag m ConnFlags.Dead) then
-        let newGen = ((connGen m) + 1) &&& 65535
-        st.ConnMeta.[ci] <- packConnMeta newGen (int ConnFlags.Dead) 0 false
-        st.ConnSend.[ci] <- 0
+    if not (metaHasFlag m ConnFlags.Dead) then
+        let newGen = (m.Gen + 1) &&& 65535
+        st.ConnMeta.[ci] <- mkConnMeta newGen (int ConnFlags.Dead) 0 false
+        st.ConnSend.[ci] <- { Off = 0; Rem = 0 }
         releaseConnPend st ci
         drainConnPipeUnref st ci
         prepShutdownCloseDirect st.Rings r slot newGen
@@ -208,21 +177,20 @@ let closeSlot (st: ReactorState) (r: int) (slot: int) : unit =
 let markClosing (st: ReactorState) (r: int) (slot: int) : unit =
     let ci = connIdx r slot
     let m = st.ConnMeta.[ci]
-    if not (connHasFlag m ConnFlags.Dead) then
+    if not (metaHasFlag m ConnFlags.Dead) then
         addConnFlag st ci ConnFlags.Closing
-        // Never close prematurely while a send is in flight, pipelined, OR a Phase-2 write is pending (B3 SHUT_WR fix!)
-        if not (connInFlight m) && (st.ConnPipe.[ci] &&& 4294967295) = 0 && not (connHasFlag m ConnFlags.WritePending) then
+        if not m.InFlight && st.ConnPipe.[ci].Head = 0 && not (metaHasFlag m ConnFlags.WritePending) then
             closeSlot st r slot
 
 let sendOrQueue (st: ReactorState) (r: int) (slot: int) (off: int) (len: int) (slabId: int) : bool =
     let ci = connIdx r slot
     let m = st.ConnMeta.[ci]
-    if connHasFlag m ConnFlags.Dead || len <= 0 then
+    if metaHasFlag m ConnFlags.Dead || len <= 0 || slabId < 0 then
         txArenaUnref st.Arena slabId
         false
-    elif not (connInFlight m) then
+    elif not m.InFlight then
         setConnSendActive st ci off len slabId
-        prepSendFixed st.Rings r slot (connGen m) slabId (st.Arena.BaseAddr + off) len
+        prepSendFixed st.Rings r slot m.Gen slabId (st.Arena.BaseAddr + off) len
         true
     else
         let node = allocPipeNode st off len slabId
@@ -232,217 +200,189 @@ let sendOrQueue (st: ReactorState) (r: int) (slot: int) (off: int) (len: int) (s
             false
         else
             let cp = st.ConnPipe.[ci]
-            let head = cp &&& 4294967295
-            let tail = Bits.shrUnsigned cp 32
-            if head = 0 then
-                st.ConnPipe.[ci] <- node ||| (node <<< 32)
+            if cp.Head = 0 then
+                if node <= 65535 then
+                    st.ConnPipe.[ci] <- { Head = node; Tail = node }
             else
-                st.PipeNext.[tail] <- node
-                st.ConnPipe.[ci] <- head ||| (node <<< 32)
+                if cp.Tail > 0 && cp.Tail < st.PipePool.Next.Length then
+                    st.PipePool.Next.[cp.Tail] <- node
+                if node <= 65535 then
+                    st.ConnPipe.[ci] <- { Head = cp.Head; Tail = node }
             true
-
-let emitAndSend (st: ReactorState) (r: int) (slot: int) (span: RespSpan) : DispatchResult =
-    if not span.Ok || span.Len <= 0 then
-        closeSlot st r slot
-        DispatchResult.Fatal
-    else
-        let slabId = txArenaCommitResponse st.Arena (span.Off + span.Len)
-        if sendOrQueue st r slot span.Off span.Len slabId then DispatchResult.SentImmediate
-        else DispatchResult.Fatal
 
 let enqueueEnobufs (st: ReactorState) (r: int) (slot: int) : unit =
     let ci = connIdx r slot
     let m = st.ConnMeta.[ci]
-    if not (connHasFlag m ConnFlags.Dead) && not (connHasFlag m ConnFlags.EnobufsQueued) then
+    if not (metaHasFlag m ConnFlags.Dead) && not (metaHasFlag m ConnFlags.EnobufsQueued) then
         let nextTail = (st.EnobufsTail + 1) &&& (ENOBUFS_Q_CAP - 1)
-        if nextTail <> st.EnobufsHead then
+        if nextTail <> st.EnobufsHead && ci >= 0 && ci <= 1048575 then
             addConnFlag st ci ConnFlags.EnobufsQueued
-            // Pack (ci, gen) together so stale entries can never arm a second RECV on a reused slot (M2 fix!)
-            st.EnobufsQ.[st.EnobufsTail] <- (ci &&& 4294967295) ||| ((connGen m) <<< 32)
+            st.EnobufsQ.[st.EnobufsTail] <- { ConnIdx = ci; Gen = m.Gen }
             st.EnobufsTail <- nextTail
         else
             closeSlot st r slot
 
-// ---- Stage 2 -> Stage 3 (Read-Phase immediate; valid Write-Phase queued for Phase 2) ----
-
-let enqueueWritePost (st: ReactorState) (ci: int) (gen: int) (keep: KeepAliveMode) (userId: int)
-                     (bodySrc: int array) (bodyOff: int) (bodyLen: int)
-                     (nameSrc: int array) (nameOff: int) (nameLen: int)
-                     (writeBodySlab: int array) : bool =
-    let w = st.WriteCount
-    let bp = st.WriteBodyPos
-    if w >= MAX_WRITE_BATCH || bp + bodyLen + nameLen > WRITE_BODY_SLAB_CAP then false
-    else
-        if bodyLen > 0 then Array.blit bodySrc bodyOff writeBodySlab bp bodyLen
-        let nameDstOff = bp + bodyLen
-        if nameLen > 0 then Array.blit nameSrc nameOff writeBodySlab nameDstOff nameLen
-        st.WriteBodyPos <- nameDstOff + nameLen
-        st.WriteConn.[w] <- ci
-        st.WriteGen.[w] <- gen
-        st.WriteKind.[w] <- 0
-        st.WriteKeep.[w] <- int keep
-        st.WriteUserId.[w] <- userId
-        st.WritePostId.[w] <- 0
-        st.WriteBodyOff.[w] <- bp
-        st.WriteBodyLen.[w] <- bodyLen
-        st.WriteNameOff.[w] <- nameDstOff
-        st.WriteNameLen.[w] <- nameLen
-        st.WriteCount <- w + 1
-        true
+// ---- Stage 2 -> Stage 3 (Read-Phase immediate with TX coalescing; Write-Phase queued for Phase 2) ----
 
 let enqueueWriteLike (st: ReactorState) (ci: int) (gen: int) (keep: KeepAliveMode) (userId: int) (postId: int) : bool =
     let w = st.WriteCount
-    if w >= MAX_WRITE_BATCH then false
+    if w >= MAX_WRITE_BATCH || w >= st.WriteQ.Conn.Length then false
     else
-        st.WriteConn.[w] <- ci
-        st.WriteGen.[w] <- gen
-        st.WriteKind.[w] <- 1
-        st.WriteKeep.[w] <- int keep
-        st.WriteUserId.[w] <- userId
-        st.WritePostId.[w] <- postId
-        st.WriteBodyOff.[w] <- 0
-        st.WriteBodyLen.[w] <- 0
-        st.WriteNameOff.[w] <- 0
-        st.WriteNameLen.[w] <- 0
+        st.WriteQ.Conn.[w] <- ci
+        st.WriteQ.Gen.[w] <- gen
+        st.WriteQ.KindKeep.[w] <- 1 ||| ((int keep) <<< 1)
+        st.WriteQ.UserId.[w] <- userId
+        st.WriteQ.PostId.[w] <- postId
+        st.WriteQ.SliceInfo.[w] <- 0
+        st.WriteSlice2.[w] <- 0
         st.WriteCount <- w + 1
         true
 
-let dispatchFramedRequest (st: ReactorState) (r: int) (slot: int) (buf: int array)
-                          (txArena: int array) (writeBodySlab: int array)
-                          (work: int array) (mac: int array) (sigBuf: int array)
-                          (seg: int array) (keyBuf: int array) (stack: int array)
-                          (nameBuf: int array) (bodyBuf: int array) : DispatchResult =
+let produceFramedResponse (st: ReactorState) (r: int) (slot: int) (buf: int array)
+                          (txArena: int array) (workPool: int array) (jsonText: int array) : RespSpan =
     let ci = connIdx r slot
-    let gen = connGen st.ConnMeta.[ci]
+    let gen = st.ConnMeta.[ci].Gen
     let route = classifyRoute buf st.Frame
     let keep = st.Frame.Keep
     match route with
     | RouteKind.GetPost ->
         let bodyStart = txArenaBeginResponse st.Arena HDR_RESERVE
-        if bodyStart < 0 then
-            closeSlot st r slot
-            DispatchResult.Fatal
+        if bodyStart < 0 then emptyRespSpan ()
         else
             let cap = (st.Arena.ActiveSlab + 1) * TX_SLAB_SIZE
-            let resp =
-                match btreeQueryPostIntoTx st.Bt st.Frame.PostId txArena st.Arena.BaseAddr cap bodyStart st.Lits with
-                | DbReadStatus.Found -> stampHttpHeader txArena bodyStart 200 keep st.Bt.LastEndPos
-                | DbReadStatus.NotFound -> emitErrorResponse txArena bodyStart cap 404 keep "post not found"
-                | _ -> emitErrorResponse txArena bodyStart cap 500 keep "internal server error"
-            emitAndSend st r slot resp
+            let rr = btreeQueryPostIntoTx st.Bt st.Frame.PostId txArena st.Arena.BaseAddr cap bodyStart st.Lits
+            match toDbReadStatus rr.Status with
+            | DbReadStatus.Found -> stampHttpHeaderFast txArena st.Arena.BaseAddr bodyStart 200 keep rr.EndPos st.Lits
+            | DbReadStatus.NotFound -> emitErrorResponse txArena bodyStart cap 404 keep "post not found"
+            | _ -> emitErrorResponse txArena bodyStart cap 500 keep "internal server error"
     | RouteKind.BadPostId ->
         let bodyStart = txArenaBeginResponse st.Arena HDR_RESERVE
-        if bodyStart < 0 then closeSlot st r slot; DispatchResult.Fatal
+        if bodyStart < 0 then emptyRespSpan ()
         else
             let cap = (st.Arena.ActiveSlab + 1) * TX_SLAB_SIZE
-            emitAndSend st r slot (emitErrorResponse txArena bodyStart cap 400 keep "invalid post id")
+            emitErrorResponse txArena bodyStart cap 400 keep "invalid post id"
     | RouteKind.GetFeed ->
         let bodyStart = txArenaBeginResponse st.Arena HDR_RESERVE
-        if bodyStart < 0 then closeSlot st r slot; DispatchResult.Fatal
+        if bodyStart < 0 then emptyRespSpan ()
         else
             let cap = (st.Arena.ActiveSlab + 1) * TX_SLAB_SIZE
-            let resp =
-                match btreeQueryFeedIntoTx st.Bt st.FeedIds st.FeedLikes txArena st.Arena.BaseAddr cap bodyStart st.Lits with
-                | DbReadStatus.Found -> stampHttpHeader txArena bodyStart 200 keep st.Bt.LastEndPos
-                | _ -> emitErrorResponse txArena bodyStart cap 500 keep "internal server error"
-            emitAndSend st r slot resp
+            let rr = btreeQueryFeedIntoTx st.Bt st.FeedIds st.FeedLikes txArena st.Arena.BaseAddr cap bodyStart st.Lits
+            match toDbReadStatus rr.Status with
+            | DbReadStatus.Found -> stampHttpHeaderFast txArena st.Arena.BaseAddr bodyStart 200 keep rr.EndPos st.Lits
+            | _ -> emitErrorResponse txArena bodyStart cap 500 keep "internal server error"
     | RouteKind.GetHealth ->
         let bodyStart = txArenaBeginResponse st.Arena HDR_RESERVE
-        if bodyStart < 0 then closeSlot st r slot; DispatchResult.Fatal
+        if bodyStart < 0 then emptyRespSpan ()
         else
             let cap = (st.Arena.ActiveSlab + 1) * TX_SLAB_SIZE
             let uptime = (monotonicSecondsInto st.TsBuf) - st.StartMono
             let status = checkHealth st.Stmts
-            emitAndSend st r slot (emitHealthResponse txArena bodyStart cap keep status uptime)
+            emitHealthResponse txArena bodyStart cap keep status uptime
     | RouteKind.CreatePost ->
-        let now = wallTimeSecondsInto st.TsBuf
-        let auth = authenticate buf st.Frame now st.Crypto st.KMeta st.Claims work mac sigBuf seg keyBuf stack nameBuf
+        if st.PassNowSec <= 0 then st.PassNowSec <- wallTimeSecondsInto st.TsBuf
+        let now = st.PassNowSec
+        let auth = authenticate buf st.Frame now st.Crypto st.Json st.Claims workPool jsonText
         if auth <> AuthOutcome.Ok then
             let bodyStart = txArenaBeginResponse st.Arena HDR_RESERVE
-            if bodyStart < 0 then closeSlot st r slot; DispatchResult.Fatal
+            if bodyStart < 0 then emptyRespSpan ()
             else
                 let cap = (st.Arena.ActiveSlab + 1) * TX_SLAB_SIZE
-                emitAndSend st r slot (emitAuthError txArena bodyStart cap keep auth)
+                emitAuthError txArena bodyStart cap keep auth
         else
-            let bodySlice = validatePostBody buf st.Frame st.KMeta keyBuf stack bodyBuf
-            if st.KMeta.BodyErr <> PostBodyError.Valid then
+            // jsonParseBytes resets jsonText.[0..], so copy username into writeBodySlab BEFORE validatePostBody.
+            let nameLen = st.Claims.NameLen
+            let bp0 = st.WriteBodyPos
+            if nameLen > 0 && bp0 + nameLen <= WRITE_BODY_SLAB_CAP then
+                Array.blit jsonText st.Claims.NameOff workPool (WRITE_BODY_SLAB_OFF + bp0) nameLen
+            let bodySlice = validatePostBody buf st.Frame st.Json workPool jsonText
+            let bodyErr = toPostBodyError bodySlice.Err
+            if bodyErr <> PostBodyError.Valid then
                 let bodyStart = txArenaBeginResponse st.Arena HDR_RESERVE
-                if bodyStart < 0 then closeSlot st r slot; DispatchResult.Fatal
+                if bodyStart < 0 then emptyRespSpan ()
                 else
                     let cap = (st.Arena.ActiveSlab + 1) * TX_SLAB_SIZE
-                    emitAndSend st r slot (emitPostBodyError txArena bodyStart cap keep st.KMeta.BodyErr)
+                    emitPostBodyError txArena bodyStart cap keep bodyErr
             else
+                let w = st.WriteCount
                 let queued =
-                    if bodySlice.ZeroCopy then
-                        if st.Claims.NameZeroCopy then
-                            enqueueWritePost st ci gen keep st.Claims.UserId buf bodySlice.Off bodySlice.Len seg st.Claims.NameOff st.Claims.NameLen writeBodySlab
-                        else
-                            enqueueWritePost st ci gen keep st.Claims.UserId buf bodySlice.Off bodySlice.Len nameBuf 0 st.Claims.NameLen writeBodySlab
+                    if w >= MAX_WRITE_BATCH || w >= st.WriteQ.Conn.Length || bp0 + nameLen + bodySlice.Len > WRITE_BODY_SLAB_CAP then false
                     else
-                        if st.Claims.NameZeroCopy then
-                            enqueueWritePost st ci gen keep st.Claims.UserId bodyBuf bodySlice.Off bodySlice.Len seg st.Claims.NameOff st.Claims.NameLen writeBodySlab
-                        else
-                            enqueueWritePost st ci gen keep st.Claims.UserId bodyBuf bodySlice.Off bodySlice.Len nameBuf 0 st.Claims.NameLen writeBodySlab
+                        let dstName = WRITE_BODY_SLAB_OFF + bp0
+                        let dstBody = dstName + nameLen
+                        if bodySlice.Len > 0 then Array.blit jsonText bodySlice.Off workPool dstBody bodySlice.Len
+                        st.WriteBodyPos <- bp0 + nameLen + bodySlice.Len
+                        st.WriteQ.Conn.[w] <- ci
+                        st.WriteQ.Gen.[w] <- gen
+                        st.WriteQ.KindKeep.[w] <- ((int keep) <<< 1)
+                        st.WriteQ.UserId.[w] <- st.Claims.UserId
+                        st.WriteQ.PostId.[w] <- 0
+                        st.WriteQ.SliceInfo.[w] <- (dstBody &&& 4294967295) ||| ((bodySlice.Len &&& 65535) <<< 32)
+                        st.WriteSlice2.[w] <- (dstName &&& 4294967295) ||| ((nameLen &&& 65535) <<< 32)
+                        st.WriteCount <- w + 1
+                        true
                 if not queued then
                     let bodyStart = txArenaBeginResponse st.Arena HDR_RESERVE
-                    if bodyStart < 0 then closeSlot st r slot; DispatchResult.Fatal
+                    if bodyStart < 0 then emptyRespSpan ()
                     else
                         let cap = (st.Arena.ActiveSlab + 1) * TX_SLAB_SIZE
-                        emitAndSend st r slot (emitErrorResponse txArena bodyStart cap 503 keep "write queue full")
+                        emitErrorResponse txArena bodyStart cap 503 keep "write queue full"
                 else
                     addConnFlag st ci ConnFlags.WritePending
-                    DispatchResult.QueuedWrite
+                    emptyRespSpan ()
     | RouteKind.LikePost ->
-        let now = wallTimeSecondsInto st.TsBuf
-        let auth = authenticate buf st.Frame now st.Crypto st.KMeta st.Claims work mac sigBuf seg keyBuf stack nameBuf
+        if st.PassNowSec <= 0 then st.PassNowSec <- wallTimeSecondsInto st.TsBuf
+        let now = st.PassNowSec
+        let auth = authenticate buf st.Frame now st.Crypto st.Json st.Claims workPool jsonText
         if auth <> AuthOutcome.Ok then
             let bodyStart = txArenaBeginResponse st.Arena HDR_RESERVE
-            if bodyStart < 0 then closeSlot st r slot; DispatchResult.Fatal
+            if bodyStart < 0 then emptyRespSpan ()
             else
                 let cap = (st.Arena.ActiveSlab + 1) * TX_SLAB_SIZE
-                emitAndSend st r slot (emitAuthError txArena bodyStart cap keep auth)
+                emitAuthError txArena bodyStart cap keep auth
         elif st.Frame.PostId <= 0 then
             let bodyStart = txArenaBeginResponse st.Arena HDR_RESERVE
-            if bodyStart < 0 then closeSlot st r slot; DispatchResult.Fatal
+            if bodyStart < 0 then emptyRespSpan ()
             else
                 let cap = (st.Arena.ActiveSlab + 1) * TX_SLAB_SIZE
-                emitAndSend st r slot (emitErrorResponse txArena bodyStart cap 400 keep "invalid post id")
+                emitErrorResponse txArena bodyStart cap 400 keep "invalid post id"
         else
             if not (enqueueWriteLike st ci gen keep st.Claims.UserId st.Frame.PostId) then
                 let bodyStart = txArenaBeginResponse st.Arena HDR_RESERVE
-                if bodyStart < 0 then closeSlot st r slot; DispatchResult.Fatal
+                if bodyStart < 0 then emptyRespSpan ()
                 else
                     let cap = (st.Arena.ActiveSlab + 1) * TX_SLAB_SIZE
-                    emitAndSend st r slot (emitErrorResponse txArena bodyStart cap 503 keep "write queue full")
+                    emitErrorResponse txArena bodyStart cap 503 keep "write queue full"
             else
                 addConnFlag st ci ConnFlags.WritePending
-                DispatchResult.QueuedWrite
+                emptyRespSpan ()
     | _ ->
         let bodyStart = txArenaBeginResponse st.Arena HDR_RESERVE
-        if bodyStart < 0 then closeSlot st r slot; DispatchResult.Fatal
+        if bodyStart < 0 then emptyRespSpan ()
         else
             let cap = (st.Arena.ActiveSlab + 1) * TX_SLAB_SIZE
-            emitAndSend st r slot (emitErrorResponse txArena bodyStart cap 404 keep "not found")
+            emitErrorResponse txArena bodyStart cap 404 keep "not found"
 
-/// Drains pipelined HTTP/1.1 requests from `buf[startOff..endIdx-1]`.
-/// Enforces strict FIFO ordering: pauses draining on `ci` as soon as a write is queued to Phase 2 (B3 fix!),
-/// and closes on `KeepAliveMode.Close` for every immediate response including rejected POSTs (B4 fix!).
+/// Drains pipelined HTTP/1.1 requests from `buf[startOff..endIdx-1]` with contiguous TX coalescing!
 let drainRequestsSlice (st: ReactorState) (r: int) (slot: int) (buf: int array) (startOff: int) (endIdx: int)
-                       (txArena: int array) (writeBodySlab: int array)
-                       (work: int array) (mac: int array) (sigBuf: int array)
-                       (seg: int array) (keyBuf: int array) (stack: int array)
-                       (nameBuf: int array) (bodyBuf: int array) : int =
+                       (txArena: int array) (workPool: int array) (jsonText: int array) : int =
     let ci = connIdx r slot
     let mutable cur = startOff
-    let mutable running = not (connHasFlag st.ConnMeta.[ci] ConnFlags.WritePending)
+    let mutable running = not (metaHasFlag st.ConnMeta.[ci] ConnFlags.WritePending)
     let mutable fatal = false
+    let mutable batchActive = false
+    let mutable batchSlab = 0
+    let mutable batchOff = 0
+    let mutable batchEnd = 0
     while running && cur < endIdx do
         match frameRequest buf cur endIdx st.Frame with
         | FrameStatus.Incomplete ->
             running <- false
         | FrameStatus.IncompleteExpect100 ->
-            let m = st.ConnMeta.[ci]
-            if not (connHasFlag m ConnFlags.ExpectSent) then
+            if batchActive then
+                let sid = txArenaCommitBatch st.Arena batchSlab batchEnd
+                if not (sendOrQueue st r slot batchOff (batchEnd - batchOff) sid) then fatal <- true
+                batchActive <- false
+            if not fatal && not (metaHasFlag st.ConnMeta.[ci] ConnFlags.ExpectSent) then
                 let bodyStart = txArenaBeginResponse st.Arena 0
                 if bodyStart < 0 then fatal <- true
                 else
@@ -455,86 +395,116 @@ let drainRequestsSlice (st: ReactorState) (r: int) (slot: int) (buf: int array) 
                         if not (sendOrQueue st r slot bodyStart (p0 - bodyStart) slabId) then fatal <- true
             running <- false
         | FrameStatus.Malformed ->
-            let bodyStart = txArenaBeginResponse st.Arena HDR_RESERVE
-            if bodyStart >= 0 then
-                let cap = (st.Arena.ActiveSlab + 1) * TX_SLAB_SIZE
-                let resp = emitErrorResponse txArena bodyStart cap 400 KeepAliveMode.Close "bad request"
-                let _ = emitAndSend st r slot resp
-                ()
-            markClosing st r slot
+            if batchActive then
+                let sid = txArenaCommitBatch st.Arena batchSlab batchEnd
+                if not (sendOrQueue st r slot batchOff (batchEnd - batchOff) sid) then fatal <- true
+                batchActive <- false
+            if not fatal then
+                let bodyStart = txArenaBeginResponse st.Arena HDR_RESERVE
+                if bodyStart >= 0 then
+                    let cap = (st.Arena.ActiveSlab + 1) * TX_SLAB_SIZE
+                    let resp = emitErrorResponse txArena bodyStart cap 400 KeepAliveMode.Close "bad request"
+                    if resp.Ok && resp.Len > 0 then
+                        let sid = txArenaCommitResponse st.Arena (resp.Off + resp.Len)
+                        let _ = sendOrQueue st r slot resp.Off resp.Len sid
+                        ()
+                markClosing st r slot
             cur <- endIdx
             running <- false
         | _ ->
-            match dispatchFramedRequest st r slot buf txArena writeBodySlab work mac sigBuf seg keyBuf stack nameBuf bodyBuf with
-            | DispatchResult.Fatal ->
+            let resp = produceFramedResponse st r slot buf txArena workPool jsonText
+            if resp.Ok && resp.Len > 0 then
+                let curSlab = st.Arena.ActiveSlab
+                if not batchActive then
+                    batchActive <- true
+                    batchSlab <- curSlab
+                    batchOff <- resp.Off
+                    batchEnd <- resp.Off + resp.Len
+                    txArenaSetCursorEnd st.Arena curSlab batchEnd
+                elif curSlab = batchSlab then
+                    if resp.Off > batchEnd then
+                        memcpyRaw (st.Arena.BaseAddr + batchEnd) (st.Arena.BaseAddr + resp.Off) resp.Len
+                    batchEnd <- batchEnd + resp.Len
+                    txArenaSetCursorEnd st.Arena curSlab batchEnd
+                else
+                    let sid = txArenaCommitBatch st.Arena batchSlab batchEnd
+                    if not (sendOrQueue st r slot batchOff (batchEnd - batchOff) sid) then
+                        fatal <- true
+                        running <- false
+                    else
+                        batchSlab <- curSlab
+                        batchOff <- resp.Off
+                        batchEnd <- resp.Off + resp.Len
+                        txArenaSetCursorEnd st.Arena curSlab batchEnd
+                if running then
+                    cur <- cur + st.Frame.Consumed
+                    clearConnFlag st ci ConnFlags.ExpectSent
+                    if st.Frame.Keep = KeepAliveMode.Close then
+                        if batchActive then
+                            let sid = txArenaCommitBatch st.Arena batchSlab batchEnd
+                            if not (sendOrQueue st r slot batchOff (batchEnd - batchOff) sid) then fatal <- true
+                            batchActive <- false
+                        if not fatal then markClosing st r slot
+                        running <- false
+            elif metaHasFlag st.ConnMeta.[ci] ConnFlags.WritePending then
+                if batchActive then
+                    let sid = txArenaCommitBatch st.Arena batchSlab batchEnd
+                    if not (sendOrQueue st r slot batchOff (batchEnd - batchOff) sid) then fatal <- true
+                    batchActive <- false
+                cur <- cur + st.Frame.Consumed
+                clearConnFlag st ci ConnFlags.ExpectSent
+                running <- false
+            else
                 fatal <- true
                 running <- false
-            | DispatchResult.QueuedWrite ->
-                cur <- cur + st.Frame.Consumed
-                clearConnFlag st ci ConnFlags.ExpectSent
-                // Stop draining further pipelined requests on this connection until Phase 2 COMMITs (B3 FIFO fix!)
-                running <- false
-            | _ ->
-                cur <- cur + st.Frame.Consumed
-                clearConnFlag st ci ConnFlags.ExpectSent
-                if st.Frame.Keep = KeepAliveMode.Close then
-                    markClosing st r slot
-                    running <- false
+    if batchActive && not fatal then
+        let sid = txArenaCommitBatch st.Arena batchSlab batchEnd
+        if not (sendOrQueue st r slot batchOff (batchEnd - batchOff) sid) then fatal <- true
     if fatal then -1 else cur - startOff
 
-/// Handles received bytes at `rxPool[pbufOff .. pbufOff + got - 1]` with ZERO copy in the common case (pendSlot = 0)
-/// and ZERO libc malloc in the fragmented/pipelined case (uses pre-allocated 256x32 KiB `reasmPool`, M1 fix!).
 let handleRecvBytes (st: ReactorState) (r: int) (slot: int) (pbufOff: int) (got: int)
-                    (rxPool: int array) (reasmPool: int array) (txArena: int array) (writeBodySlab: int array)
-                    (work: int array) (mac: int array) (sigBuf: int array)
-                    (seg: int array) (keyBuf: int array) (stack: int array)
-                    (nameBuf: int array) (bodyBuf: int array) : unit =
+                    (rxPool: int array) (txArena: int array) (workPool: int array) (jsonText: int array) : unit =
     let ci = connIdx r slot
-    let pendSlot = st.ConnPendSlot.[ci]
-    let pendLen = st.ConnPendLen.[ci]
-    if pendSlot = 0 then
-        if connHasFlag st.ConnMeta.[ci] ConnFlags.WritePending then
-            // Connection already has a Phase-2 write pending: stash bytes in zero-malloc reasmPool until after COMMIT!
+    let pend = st.ConnPend.[ci]
+    if pend.Slot = 0 then
+        if metaHasFlag st.ConnMeta.[ci] ConnFlags.WritePending then
             if got > MAX_PEND then closeSlot st r slot
             else
                 let ns = allocReasmSlot st
                 if ns = 0 then closeSlot st r slot
                 else
-                    let baseOff = (ns - 1) * REASM_SLOT_SIZE
-                    Array.blit rxPool pbufOff reasmPool baseOff got
-                    st.ConnPendSlot.[ci] <- ns
-                    st.ConnPendLen.[ci] <- got
+                    let baseOff = REASM_POOL_OFF + (ns - 1) * REASM_SLOT_SIZE
+                    Array.blit rxPool pbufOff workPool baseOff got
+                    setConnPend st ci ns got
         else
-            // ZERO-COPY FAST PATH: parse directly inside kernel PBUF_RING `rxPool` slice!
-            let used = drainRequestsSlice st r slot rxPool pbufOff (pbufOff + got) txArena writeBodySlab work mac sigBuf seg keyBuf stack nameBuf bodyBuf
+            let used = drainRequestsSlice st r slot rxPool pbufOff (pbufOff + got) txArena workPool jsonText
             if used < 0 then
                 closeSlot st r slot
-            elif not (connHasFlag st.ConnMeta.[ci] (ConnFlags.Dead ||| ConnFlags.Closing)) then
+            elif not (metaHasFlag st.ConnMeta.[ci] (ConnFlags.Dead ||| ConnFlags.Closing)) then
                 let rem = got - used
                 if rem > MAX_PEND then closeSlot st r slot
                 elif rem > 0 then
                     let ns = allocReasmSlot st
                     if ns = 0 then closeSlot st r slot
                     else
-                        let baseOff = (ns - 1) * REASM_SLOT_SIZE
-                        Array.blit rxPool (pbufOff + used) reasmPool baseOff rem
-                        st.ConnPendSlot.[ci] <- ns
-                        st.ConnPendLen.[ci] <- rem
+                        let baseOff = REASM_POOL_OFF + (ns - 1) * REASM_SLOT_SIZE
+                        Array.blit rxPool (pbufOff + used) workPool baseOff rem
+                        setConnPend st ci ns rem
     else
-        let baseOff = (pendSlot - 1) * REASM_SLOT_SIZE
-        if pendLen + got > REASM_SLOT_SIZE then
+        let baseOff = REASM_POOL_OFF + (pend.Slot - 1) * REASM_SLOT_SIZE
+        if pend.Len + got > REASM_SLOT_SIZE then
             closeSlot st r slot
         else
-            Array.blit rxPool pbufOff reasmPool (baseOff + pendLen) got
-            let total = pendLen + got
-            if connHasFlag st.ConnMeta.[ci] ConnFlags.WritePending then
+            Array.blit rxPool pbufOff workPool (baseOff + pend.Len) got
+            let total = pend.Len + got
+            if metaHasFlag st.ConnMeta.[ci] ConnFlags.WritePending then
                 if total > MAX_PEND then closeSlot st r slot
-                else st.ConnPendLen.[ci] <- total
+                else setConnPend st ci pend.Slot total
             else
-                let used = drainRequestsSlice st r slot reasmPool baseOff (baseOff + total) txArena writeBodySlab work mac sigBuf seg keyBuf stack nameBuf bodyBuf
+                let used = drainRequestsSlice st r slot workPool baseOff (baseOff + total) txArena workPool jsonText
                 if used < 0 then
                     closeSlot st r slot
-                elif connHasFlag st.ConnMeta.[ci] (ConnFlags.Dead ||| ConnFlags.Closing) then
+                elif metaHasFlag st.ConnMeta.[ci] (ConnFlags.Dead ||| ConnFlags.Closing) then
                     releaseConnPend st ci
                 else
                     let rem = total - used
@@ -544,112 +514,108 @@ let handleRecvBytes (st: ReactorState) (r: int) (slot: int) (pbufOff: int) (got:
                         closeSlot st r slot
                     else
                         if used > 0 then
-                            Array.blit reasmPool (baseOff + used) reasmPool baseOff rem
-                        st.ConnPendLen.[ci] <- rem
+                            Array.blit workPool (baseOff + used) workPool baseOff rem
+                        setConnPend st ci pend.Slot rem
 
 // ---- Phase 2: Atomic Durable Group Commit (Rule 6: COMMIT before submitting any held SEND!) ----
 
-let toKeepMode (v: int) : KeepAliveMode =
-    match v with
-    | 1 -> KeepAliveMode.Http11Implicit
-    | 2 -> KeepAliveMode.Http10Explicit
-    | _ -> KeepAliveMode.Close
-
-let executeWritePhase (st: ReactorState) (isoBuf: int array) (reasmPool: int array) (txArena: int array) (writeBodySlab: int array)
-                      (work: int array) (mac: int array) (sigBuf: int array)
-                      (seg: int array) (keyBuf: int array) (stack: int array)
-                      (nameBuf: int array) (bodyBuf: int array) : unit =
+let executeWritePhase (st: ReactorState) (txArena: int array) (workPool: int array) (jsonText: int array) : unit =
     let wc = st.WriteCount
     if wc > 0 then
         st.WriteCount <- 0
         btreeCloseReadBatch st.Bt
         let okBegin = execTxStmt st.Stmts.BeginTx
         if not okBegin then
-            let mutable i = 0
-            while i < wc do
-                let ci = st.WriteConn.[i]
-                if connGen st.ConnMeta.[ci] = st.WriteGen.[i] then
-                    clearConnFlag st ci ConnFlags.WritePending
-                    closeSlot st (Bits.shrUnsigned ci 16) (ci &&& 65535)
-                i <- i + 1
-            st.WriteBodyPos <- 0
-        else
-            let _ = c_clock_gettime CLOCK_REALTIME st.TsBuf
-            formatUtcIsoMs st.TsBuf.[0] st.TsBuf.[1] st.Clock isoBuf
-            let mutable heldCnt = 0
-            let mutable writeError = false
-            let mutable i = 0
-            while i < wc do
-                let ci = st.WriteConn.[i]
-                let gen = st.WriteGen.[i]
-                if connGen st.ConnMeta.[ci] = gen && not (connHasFlag st.ConnMeta.[ci] ConnFlags.Dead) then
-                    let bodyStart = txArenaBeginResponse st.Arena HDR_RESERVE
-                    if bodyStart < 0 then
-                        // M3 fix: never hang silently on arena exhaustion
-                        writeError <- true
+            for i in 0 .. wc - 1 do
+                if i < st.WriteQ.Conn.Length then
+                    let ci = st.WriteQ.Conn.[i]
+                    if st.ConnMeta.[ci].Gen = st.WriteQ.Gen.[i] then
                         clearConnFlag st ci ConnFlags.WritePending
                         closeSlot st (Bits.shrUnsigned ci 16) (ci &&& 65535)
-                    else
-                        let cap = (st.Arena.ActiveSlab + 1) * TX_SLAB_SIZE
-                        let keep = toKeepMode st.WriteKeep.[i]
-                        let resp =
-                            if st.WriteKind.[i] = 0 then
-                                let endPos =
-                                    createPostDirectSlice st.Db st.Stmts st.WriteUserId.[i]
-                                        writeBodySlab st.WriteBodyOff.[i] st.WriteBodyLen.[i]
-                                        writeBodySlab st.WriteNameOff.[i] st.WriteNameLen.[i]
-                                        isoBuf txArena st.Arena.BaseAddr cap bodyStart st.Lits
-                                if endPos >= bodyStart then stampHttpHeader txArena bodyStart 201 keep endPos
-                                else emitErrorResponse txArena bodyStart cap 500 keep "internal server error"
-                            else
-                                let outcome = likePost st.Db st.Stmts st.Bt st.WriteUserId.[i] st.WritePostId.[i]
-                                emitLikeResponse txArena bodyStart cap keep st.WritePostId.[i] outcome
-                        if resp.Ok && resp.Len > 0 then
-                            let slabId = txArenaCommitResponse st.Arena (resp.Off + resp.Len)
-                            st.HeldConn.[heldCnt] <- ci
-                            st.HeldGen.[heldCnt] <- gen
-                            st.HeldOff.[heldCnt] <- resp.Off
-                            st.HeldLen.[heldCnt] <- resp.Len
-                            st.HeldSlab.[heldCnt] <- slabId
-                            st.HeldClose.[heldCnt] <- if keep = KeepAliveMode.Close then 1 else 0
-                            heldCnt <- heldCnt + 1
-                        else
-                            writeError <- true
+            st.WriteBodyPos <- 0
+        else
+            let mutable isoReady = false
+            let mutable heldCnt = 0
+            for i in 0 .. wc - 1 do
+                if i < st.WriteQ.Conn.Length then
+                    let ci = st.WriteQ.Conn.[i]
+                    let gen = st.WriteQ.Gen.[i]
+                    if st.ConnMeta.[ci].Gen = gen && not (metaHasFlag st.ConnMeta.[ci] ConnFlags.Dead) then
+                        let bodyStart = txArenaBeginResponse st.Arena HDR_RESERVE
+                        if bodyStart < 0 then
                             clearConnFlag st ci ConnFlags.WritePending
                             closeSlot st (Bits.shrUnsigned ci 16) (ci &&& 65535)
-                i <- i + 1
+                        else
+                            let cap = (st.Arena.ActiveSlab + 1) * TX_SLAB_SIZE
+                            let kk = st.WriteQ.KindKeep.[i]
+                            let kind = kk &&& 1
+                            let keep = toKeepMode (Bits.shrUnsigned kk 1)
+                            let resp =
+                                if kind = 0 then
+                                    if not isoReady then
+                                        let _ = c_clock_gettime CLOCK_REALTIME st.TsBuf
+                                        if SCR_ISO_OFF + 24 <= workPool.Length then
+                                            formatUtcIsoMsAt st.TsBuf.[0] st.TsBuf.[1] st.Clock workPool SCR_ISO_OFF
+                                        isoReady <- true
+                                    let s1 = st.WriteQ.SliceInfo.[i]
+                                    let s2 = st.WriteSlice2.[i]
+                                    let bOff = s1 &&& 4294967295
+                                    let bLen = (Bits.shrUnsigned s1 32) &&& 65535
+                                    let nOff = s2 &&& 4294967295
+                                    let nLen = (Bits.shrUnsigned s2 32) &&& 65535
+                                    let endPos =
+                                        createPostDirectSlice st.Db st.Stmts st.WriteQ.UserId.[i]
+                                            workPool bOff bLen nOff nLen SCR_ISO_OFF
+                                            txArena st.Arena.BaseAddr cap bodyStart st.Lits
+                                    if endPos >= bodyStart then stampHttpHeaderFast txArena st.Arena.BaseAddr bodyStart 201 keep endPos st.Lits
+                                    else emitErrorResponse txArena bodyStart cap 500 keep "internal server error"
+                                else
+                                    let outcome = likePost st.Db st.Stmts st.Bt st.WriteQ.UserId.[i] st.WriteQ.PostId.[i]
+                                    emitLikeResponse txArena bodyStart cap keep st.WriteQ.PostId.[i] outcome
+                            if resp.Ok && resp.Len > 0 && heldCnt < st.Held.Conn.Length then
+                                let slabId = txArenaCommitResponse st.Arena (resp.Off + resp.Len)
+                                st.Held.Conn.[heldCnt] <- ci
+                                st.Held.Gen.[heldCnt] <- gen
+                                st.Held.Off.[heldCnt] <- resp.Off
+                                st.Held.Len.[heldCnt] <- resp.Len
+                                st.Held.Slab.[heldCnt] <- slabId
+                                st.Held.Close.[heldCnt] <- if keep = KeepAliveMode.Close then 1 else 0
+                                heldCnt <- heldCnt + 1
+                            else
+                                clearConnFlag st ci ConnFlags.WritePending
+                                closeSlot st (Bits.shrUnsigned ci 16) (ci &&& 65535)
             btreeCloseReadBatch st.Bt
-            let committed = (not writeError) && execTxStmt st.Stmts.CommitTx
+            let committed = execTxStmt st.Stmts.CommitTx
             if committed then
                 st.WalCommits <- st.WalCommits + 1
-                let mutable h = 0
-                while h < heldCnt do
-                    let ci = st.HeldConn.[h]
-                    let r = Bits.shrUnsigned ci 16
-                    let slot = ci &&& 65535
-                    if connGen st.ConnMeta.[ci] = st.HeldGen.[h] && not (connHasFlag st.ConnMeta.[ci] ConnFlags.Dead) then
-                        clearConnFlag st ci ConnFlags.WritePending
-                        let ok = sendOrQueue st r slot st.HeldOff.[h] st.HeldLen.[h] st.HeldSlab.[h]
-                        if ok then
-                            if st.HeldClose.[h] <> 0 || connHasFlag st.ConnMeta.[ci] ConnFlags.Closing then
-                                markClosing st r slot
-                            elif st.ConnPendSlot.[ci] > 0 && st.ConnPendLen.[ci] > 0 then
-                                // Drain any pipelined requests that waited behind this write in strict FIFO order (B3 fix!)
-                                let ps = st.ConnPendSlot.[ci]
-                                let baseOff = (ps - 1) * REASM_SLOT_SIZE
-                                let plen = st.ConnPendLen.[ci]
-                                let used = drainRequestsSlice st r slot reasmPool baseOff (baseOff + plen) txArena writeBodySlab work mac sigBuf seg keyBuf stack nameBuf bodyBuf
-                                if used < 0 then closeSlot st r slot
-                                elif connHasFlag st.ConnMeta.[ci] (ConnFlags.Dead ||| ConnFlags.Closing) then releaseConnPend st ci
-                                else
-                                    let rem = plen - used
-                                    if rem = 0 then releaseConnPend st ci
-                                    elif used > 0 then
-                                        Array.blit reasmPool (baseOff + used) reasmPool baseOff rem
-                                        st.ConnPendLen.[ci] <- rem
-                    else
-                        txArenaUnref st.Arena st.HeldSlab.[h]
-                    h <- h + 1
+                if heldCnt > 0 then
+                    for h in 0 .. heldCnt - 1 do
+                        if h < st.Held.Conn.Length then
+                            let ci = st.Held.Conn.[h]
+                            let r = Bits.shrUnsigned ci 16
+                            let slot = ci &&& 65535
+                            if st.ConnMeta.[ci].Gen = st.Held.Gen.[h] && not (metaHasFlag st.ConnMeta.[ci] ConnFlags.Dead) then
+                                clearConnFlag st ci ConnFlags.WritePending
+                                let ok = sendOrQueue st r slot st.Held.Off.[h] st.Held.Len.[h] st.Held.Slab.[h]
+                                if ok then
+                                    if st.Held.Close.[h] <> 0 || metaHasFlag st.ConnMeta.[ci] ConnFlags.Closing then
+                                        markClosing st r slot
+                                    else
+                                        let pend = st.ConnPend.[ci]
+                                        if pend.Slot > 0 && pend.Len > 0 then
+                                            let baseOff = REASM_POOL_OFF + (pend.Slot - 1) * REASM_SLOT_SIZE
+                                            let plen = pend.Len
+                                            let used = drainRequestsSlice st r slot workPool baseOff (baseOff + plen) txArena workPool jsonText
+                                            if used < 0 then closeSlot st r slot
+                                            elif metaHasFlag st.ConnMeta.[ci] (ConnFlags.Dead ||| ConnFlags.Closing) then releaseConnPend st ci
+                                            else
+                                                let rem = plen - used
+                                                if rem = 0 then releaseConnPend st ci
+                                                elif used > 0 then
+                                                    Array.blit workPool (baseOff + used) workPool baseOff rem
+                                                    setConnPend st ci pend.Slot rem
+                            else
+                                txArenaUnref st.Arena st.Held.Slab.[h]
                 btreeCloseReadBatch st.Bt
                 if not st.CkptFallbackApplied && checkpointerFailed st.Ckpt then
                     st.CkptFallbackApplied <- true
@@ -660,48 +626,45 @@ let executeWritePhase (st: ReactorState) (isoBuf: int array) (reasmPool: int arr
                     triggerCheckpointer st.Ckpt
             else
                 let _ = execTxStmt st.Stmts.RollbackTx
-                let mutable h = 0
-                while h < heldCnt do
-                    txArenaUnref st.Arena st.HeldSlab.[h]
-                    let ci = st.HeldConn.[h]
-                    if connGen st.ConnMeta.[ci] = st.HeldGen.[h] then
-                        clearConnFlag st ci ConnFlags.WritePending
-                        closeSlot st (Bits.shrUnsigned ci 16) (ci &&& 65535)
-                    h <- h + 1
+                if heldCnt > 0 then
+                    for h in 0 .. heldCnt - 1 do
+                        if h < st.Held.Conn.Length then
+                            txArenaUnref st.Arena st.Held.Slab.[h]
+                            let ci = st.Held.Conn.[h]
+                            if st.ConnMeta.[ci].Gen = st.Held.Gen.[h] then
+                                clearConnFlag st ci ConnFlags.WritePending
+                                closeSlot st (Bits.shrUnsigned ci 16) (ci &&& 65535)
             st.WriteBodyPos <- 0
 
 // ---- CQE Processing Loop ----
 
-let processOneCqe (st: ReactorState) (r: int) (ud: int) (res: int) (cqeFlags: int)
-                  (rxPool: int array) (reasmPool: int array) (txArena: int array) (writeBodySlab: int array)
-                  (work: int array) (mac: int array) (sigBuf: int array)
-                  (seg: int array) (keyBuf: int array) (stack: int array)
-                  (nameBuf: int array) (bodyBuf: int array) : unit =
-    let op = udOp ud
-    let slot = udSlot ud
-    let cqeGen = udGen ud
+let processOneCqe (st: ReactorState) (r: int) (rawUd: int) (res: int) (cqeFlags: int)
+                  (rxPool: int array) (txArena: int array) (workPool: int array) (jsonText: int array) : unit =
+    let ud = decodeUserData rawUd
+    let op = toUringOpKind ud.Op
+    let slot = ud.Slot
+    let cqeGen = ud.Gen
     let hasBuf = (cqeFlags &&& IORING_CQE_F_BUFFER) <> 0
     let bid = if hasBuf then (Bits.shrUnsigned cqeFlags IORING_CQE_BUFFER_SHIFT) &&& PBUF_MASK else -1
     match op with
     | UringOpKind.Accept ->
-        let lidx = udSlab ud
+        let lidx = ud.Slab
         if (cqeFlags &&& IORING_CQE_F_MORE) = 0 then
             st.Rings.AcceptArmedMask.[r] <- st.Rings.AcceptArmedMask.[r] &&& (~~~(1 <<< lidx))
         if res >= 0 && res < st.Rings.FilesPerRing then
             let newSlot = res
             let ci = connIdx r newSlot
-            let nextGen = ((connGen st.ConnMeta.[ci]) + 1) &&& 65535
-            st.ConnMeta.[ci] <- packConnMeta nextGen (int ConnFlags.RecvArmed) 0 false
-            st.ConnSend.[ci] <- 0
-            st.ConnPendSlot.[ci] <- 0
-            st.ConnPendLen.[ci] <- 0
-            st.ConnPipe.[ci] <- 0
+            let nextGen = (st.ConnMeta.[ci].Gen + 1) &&& 65535
+            st.ConnMeta.[ci] <- mkConnMeta nextGen (int ConnFlags.RecvArmed) 0 false
+            st.ConnSend.[ci] <- { Off = 0; Rem = 0 }
+            st.ConnPend.[ci] <- { Slot = 0; Len = 0 }
+            st.ConnPipe.[ci] <- { Head = 0; Tail = 0 }
             st.Rings.LiveConns.[r] <- st.Rings.LiveConns.[r] + 1
             prepRecvMulti st.Rings r newSlot nextGen
     | UringOpKind.RecvMulti | UringOpKind.RecvOnce ->
         let ci = connIdx r slot
         let m = st.ConnMeta.[ci]
-        let isLive = (connGen m = cqeGen) && not (connHasFlag m ConnFlags.Dead)
+        let isLive = (m.Gen = cqeGen) && not (metaHasFlag m ConnFlags.Dead)
         let more = (cqeFlags &&& IORING_CQE_F_MORE) <> 0
         if not isLive then
             if hasBuf then recyclePbuf st.Rings r bid
@@ -711,7 +674,7 @@ let processOneCqe (st: ReactorState) (r: int) (ud: int) (res: int) (cqeFlags: in
             enqueueEnobufs st r slot
         elif res = -EAGAIN && op = UringOpKind.RecvOnce then
             if hasBuf then recyclePbuf st.Rings r bid
-            if not (connHasFlag m ConnFlags.Closing) then
+            if not (metaHasFlag m ConnFlags.Closing) then
                 addConnFlag st ci ConnFlags.RecvArmed
                 prepRecvMulti st.Rings r slot cqeGen
         elif res <= 0 then
@@ -720,10 +683,10 @@ let processOneCqe (st: ReactorState) (r: int) (ud: int) (res: int) (cqeFlags: in
             else closeSlot st r slot
         else
             let pbufOff = (r * PBUF_COUNT + bid) * PBUF_SIZE
-            handleRecvBytes st r slot pbufOff res rxPool reasmPool txArena writeBodySlab work mac sigBuf seg keyBuf stack nameBuf bodyBuf
+            handleRecvBytes st r slot pbufOff res rxPool txArena workPool jsonText
             if hasBuf then recyclePbuf st.Rings r bid
             let mAfter = st.ConnMeta.[ci]
-            if connGen mAfter = cqeGen && not (connHasFlag mAfter (ConnFlags.Dead ||| ConnFlags.Closing)) then
+            if mAfter.Gen = cqeGen && not (metaHasFlag mAfter (ConnFlags.Dead ||| ConnFlags.Closing)) then
                 if op = UringOpKind.RecvMulti && not more then
                     prepRecvMulti st.Rings r slot cqeGen
                 elif op = UringOpKind.RecvOnce then
@@ -733,10 +696,10 @@ let processOneCqe (st: ReactorState) (r: int) (ud: int) (res: int) (cqeFlags: in
                     else
                         enqueueEnobufs st r slot
     | UringOpKind.Send ->
-        let cqeSlab = udSlab ud
+        let cqeSlab = ud.Slab
         let ci = connIdx r slot
         let m = st.ConnMeta.[ci]
-        if connGen m <> cqeGen || connHasFlag m ConnFlags.Dead then
+        if m.Gen <> cqeGen || metaHasFlag m ConnFlags.Dead then
             txArenaUnref st.Arena cqeSlab
         elif res <= 0 then
             txArenaUnref st.Arena cqeSlab
@@ -744,31 +707,30 @@ let processOneCqe (st: ReactorState) (r: int) (ud: int) (res: int) (cqeFlags: in
             closeSlot st r slot
         else
             let cs = st.ConnSend.[ci]
-            let off = cs &&& 4294967295
-            let rem = Bits.shrUnsigned cs 32
-            if res < rem then
-                let newOff = off + res
-                let newRem = rem - res
+            if res < cs.Rem then
+                let newOff = cs.Off + res
+                let newRem = cs.Rem - res
                 setConnSendActive st ci newOff newRem cqeSlab
                 prepSendFixed st.Rings r slot cqeGen cqeSlab (st.Arena.BaseAddr + newOff) newRem
             else
                 txArenaUnref st.Arena cqeSlab
                 let cp = st.ConnPipe.[ci]
-                let head = cp &&& 4294967295
-                if head > 0 && head < PIPE_POOL_CAP then
-                    let next = st.PipeNext.[head]
-                    let pOff = st.PipeOff.[head]
-                    let pLen = st.PipeLen.[head]
-                    let pSlab = st.PipeSlab.[head]
-                    freePipeNode st head
-                    if next = 0 then st.ConnPipe.[ci] <- 0
-                    else st.ConnPipe.[ci] <- next ||| (cp &&& (-4294967296))
+                if cp.Head > 0 && cp.Head < st.PipePool.Next.Length then
+                    let next = st.PipePool.Next.[cp.Head]
+                    let pOff = st.PipePool.Off.[cp.Head]
+                    let pLen = st.PipePool.Len.[cp.Head]
+                    let pSlab = st.PipePool.Slab.[cp.Head]
+                    freePipeNode st cp.Head
+                    if next = 0 then
+                        st.ConnPipe.[ci] <- { Head = 0; Tail = 0 }
+                    elif next <= 65535 then
+                        st.ConnPipe.[ci] <- { Head = next; Tail = cp.Tail }
                     setConnSendActive st ci pOff pLen pSlab
                     prepSendFixed st.Rings r slot cqeGen pSlab (st.Arena.BaseAddr + pOff) pLen
                 else
                     clearConnSendActive st ci
                     let mEnd = st.ConnMeta.[ci]
-                    if connHasFlag mEnd ConnFlags.Closing && not (connHasFlag mEnd ConnFlags.WritePending) then
+                    if metaHasFlag mEnd ConnFlags.Closing && not (metaHasFlag mEnd ConnFlags.WritePending) then
                         closeSlot st r slot
     | UringOpKind.Close ->
         if st.Rings.LiveConns.[r] > 0 then
@@ -781,15 +743,14 @@ let drainEnobufsFifo (st: ReactorState) : unit =
     while st.EnobufsHead <> st.EnobufsTail && drained < 256 do
         let entry = st.EnobufsQ.[st.EnobufsHead]
         st.EnobufsHead <- (st.EnobufsHead + 1) &&& (ENOBUFS_Q_CAP - 1)
-        let ci = entry &&& 4294967295
-        let qGen = (Bits.shrUnsigned entry 32) &&& 65535
+        let ci = entry.ConnIdx
+        let qGen = entry.Gen
         let r = Bits.shrUnsigned ci 16
         let slot = ci &&& 65535
         let m = st.ConnMeta.[ci]
-        // M2 fix: verify exact generation & EnobufsQueued flag so stale entries can never double-arm RECV!
-        if connGen m = qGen && connHasFlag m ConnFlags.EnobufsQueued then
+        if m.Gen = qGen && metaHasFlag m ConnFlags.EnobufsQueued then
             clearConnFlag st ci ConnFlags.EnobufsQueued
-            if not (connHasFlag m (ConnFlags.Dead ||| ConnFlags.Closing)) then
+            if not (metaHasFlag m (ConnFlags.Dead ||| ConnFlags.Closing)) then
                 prepRecvSingleDontwait st.Rings r slot qGen
         drained <- drained + 1
 
@@ -813,13 +774,11 @@ let createReusePortListeners (port: int) (one: int array) (listeners: int array)
             else
                 listeners.[i] <- fd
         i <- i + 1
-    if not ok then
-        let mutable j = 0
-        while j < i do
+    if not ok && i > 0 then
+        for j in 0 .. i - 1 do
             if listeners.[j] >= 0 then
                 let _ = c_close listeners.[j]
                 listeners.[j] <- -1
-            j <- j + 1
     ok
 
 [<EntryPoint>]
@@ -853,9 +812,14 @@ let main () : int =
                     let _ = execPragma db "PRAGMA wal_autocheckpoint=1000"
                     ()
 
-                let ct = createCryptoTables ()
-                let work : int array = Array.zeroCreate WORK_LEN
-                if not (initHmacKey ct work secret secretLen) then
+                // 4 packed octet pools (~10.5 MiB total vs 42+ MiB previously, zero hot-path malloc!)
+                let rxPool : int array = Array.zeroCreate RX_POOL_CAP
+                let txArena : int array = Array.zeroCreate TX_ARENA_CAP
+                let workPool : int array = Array.zeroCreate WORK_POOL_CAP
+                let jsonText : int array = Array.zeroCreate JSON_TEXT_POOL_CAP
+
+                let cs = createCryptoState ()
+                if not (initHmacKey cs workPool secret secretLen) then
                     stopCheckpointer ckpt
                     closeDatabase db stmts
                     Console.ewriteln "error: failed to initialize HMAC key"
@@ -864,31 +828,13 @@ let main () : int =
                     let one : int array = Array.zeroCreate 4
                     writeU32LE one 0 1
                     let port = envPort 3000
-                    let listeners : int array = Array.zeroCreate LISTENER_COUNT
-                    let mutable li = 0
-                    while li < LISTENER_COUNT do
-                        listeners.[li] <- -1
-                        li <- li + 1
+                    let listeners = mutable [ for _ in 0 .. LISTENER_COUNT - 1 -> -1 ]
                     if not (createReusePortListeners port one listeners) then
                         stopCheckpointer ckpt
                         closeDatabase db stmts
                         Console.ewriteln "error: failed to bind/listen on HOST:PORT"
                         5
                     else
-                        // Pre-allocated static Clef octet pools (zero hot-path malloc/realloc/free!)
-                        let rxPool : int array = Array.zeroCreate RX_POOL_CAP
-                        let reasmPool : int array = Array.zeroCreate REASM_POOL_CAP
-                        let txArena : int array = Array.zeroCreate TX_ARENA_CAP
-                        let writeBodySlab : int array = Array.zeroCreate WRITE_BODY_SLAB_CAP
-                        let isoBuf : int array = Array.zeroCreate 24
-                        let mac : int array = Array.zeroCreate 32
-                        let sigBuf : int array = Array.zeroCreate 64
-                        let seg : int array = Array.zeroCreate 4096
-                        let keyBuf : int array = Array.zeroCreate 256
-                        let stack : int array = Array.zeroCreate MAX_DEPTH
-                        let nameBuf : int array = Array.zeroCreate 512
-                        let bodyBuf : int array = Array.zeroCreate MAX_BODY
-
                         let rings = createRingPool filesPerRing (bufAddr rxPool) listeners
                         if not (initRing rings 0) then
                             stopCheckpointer ckpt
@@ -910,10 +856,10 @@ let main () : int =
                                 Bt = bt
                                 Ckpt = ckpt
                                 Clock = clock
-                                Crypto = ct
+                                Crypto = cs
+                                Json = createJsonScratch ()
                                 Frame = createRequestFrame ()
                                 Claims = createAuthClaims ()
-                                KMeta = createDecodedStrMeta ()
                                 Rings = rings
                                 Arena = createTxArenaState (bufAddr txArena)
                                 TsBuf = tsBuf
@@ -921,38 +867,22 @@ let main () : int =
                                 FeedLikes = Array.zeroCreate 20
                                 ConnMeta = Array.zeroCreate TOTAL_CONN_SLOTS
                                 ConnSend = Array.zeroCreate TOTAL_CONN_SLOTS
-                                ConnPendSlot = Array.zeroCreate TOTAL_CONN_SLOTS
-                                ConnPendLen = Array.zeroCreate TOTAL_CONN_SLOTS
+                                ConnPend = Array.zeroCreate TOTAL_CONN_SLOTS
                                 ConnPipe = Array.zeroCreate TOTAL_CONN_SLOTS
                                 ReasmNext = Array.zeroCreate (REASM_SLOT_COUNT + 1)
                                 ReasmFreeHead = 1
-                                PipeNext = Array.zeroCreate PIPE_POOL_CAP
-                                PipeOff = Array.zeroCreate PIPE_POOL_CAP
-                                PipeLen = Array.zeroCreate PIPE_POOL_CAP
-                                PipeSlab = Array.zeroCreate PIPE_POOL_CAP
+                                PipePool = createPipePoolSoA PIPE_POOL_CAP
                                 PipeFreeHead = 1
-                                WriteConn = Array.zeroCreate MAX_WRITE_BATCH
-                                WriteGen = Array.zeroCreate MAX_WRITE_BATCH
-                                WriteKind = Array.zeroCreate MAX_WRITE_BATCH
-                                WriteKeep = Array.zeroCreate MAX_WRITE_BATCH
-                                WriteUserId = Array.zeroCreate MAX_WRITE_BATCH
-                                WritePostId = Array.zeroCreate MAX_WRITE_BATCH
-                                WriteBodyOff = Array.zeroCreate MAX_WRITE_BATCH
-                                WriteBodyLen = Array.zeroCreate MAX_WRITE_BATCH
-                                WriteNameOff = Array.zeroCreate MAX_WRITE_BATCH
-                                WriteNameLen = Array.zeroCreate MAX_WRITE_BATCH
-                                HeldConn = Array.zeroCreate MAX_WRITE_BATCH
-                                HeldGen = Array.zeroCreate MAX_WRITE_BATCH
-                                HeldOff = Array.zeroCreate MAX_WRITE_BATCH
-                                HeldLen = Array.zeroCreate MAX_WRITE_BATCH
-                                HeldSlab = Array.zeroCreate MAX_WRITE_BATCH
-                                HeldClose = Array.zeroCreate MAX_WRITE_BATCH
+                                WriteQ = createWriteQueueSoA MAX_WRITE_BATCH
+                                WriteSlice2 = Array.zeroCreate MAX_WRITE_BATCH
+                                Held = createHeldSendSoA MAX_WRITE_BATCH
                                 EnobufsQ = Array.zeroCreate ENOBUFS_Q_CAP
                                 EnobufsHead = 0
                                 EnobufsTail = 0
                                 WriteCount = 0
                                 WriteBodyPos = 0
                                 WalCommits = 0
+                                PassNowSec = 0
                                 CkptFallbackApplied = false
                             }
                             initReasmPool st
@@ -961,6 +891,7 @@ let main () : int =
 
                             let mutable running = true
                             while running do
+                                st.PassNowSec <- 0
                                 let mutable totalDrained = 0
                                 let activeN = st.Rings.ActiveRings
                                 let mutable r = 0
@@ -979,21 +910,21 @@ let main () : int =
                                         head <- (head + 1) &&& 4294967295
                                         ringDrained <- ringDrained + 1
                                         totalDrained <- totalDrained + 1
-                                        processOneCqe st r ud res cqeFlags rxPool reasmPool txArena writeBodySlab work mac sigBuf seg keyBuf stack nameBuf bodyBuf
+                                        processOneCqe st r ud res cqeFlags rxPool txArena workPool jsonText
                                     if ringDrained > 0 then
                                         storeRelU32 cqHeadPtr head
                                     r <- r + 1
 
                                 btreeCloseReadBatch st.Bt
 
-                                // Phase 2: durable group commit (loop in case pipelined post-commit drain enqueued another write)
                                 while st.WriteCount > 0 do
-                                    executeWritePhase st isoBuf reasmPool txArena writeBodySlab work mac sigBuf seg keyBuf stack nameBuf bodyBuf
+                                    executeWritePhase st txArena workPool jsonText
 
                                 drainEnobufsFifo st
                                 refillAccepts st.Rings
                                 drainCheckpointerDone st.Ckpt
-                                submitAndWait st.Rings (totalDrained > 0 || st.EnobufsHead <> st.EnobufsTail)
+                                let canBlock = (totalDrained < MAX_CQES_PER_PASS) && (st.EnobufsHead = st.EnobufsTail)
+                                submitAndWait st.Rings canBlock
 
                             stopCheckpointer ckpt
                             closeDatabase db stmts

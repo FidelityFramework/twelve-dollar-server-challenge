@@ -1,0 +1,350 @@
+module Fidelity.Data.SpanScanner
+
+// =========================================================================
+// Pure-NTU Zero-Allocation Byte-Span Scanner & Pooled Output Writer
+// Shared substrate for Fidelity.Data (JSON, TOML, CSV, YAML, XML).
+// =========================================================================
+
+// Common error codes (0 = OK, negative = error)
+let literal FD_OK = 0
+let literal FD_ERR_SYNTAX = -1
+let literal FD_ERR_EOF = -2
+let literal FD_ERR_OVERFLOW = -3
+let literal FD_ERR_DUPLICATE = -4
+let literal FD_ERR_DEPTH = -5
+let literal FD_ERR_INVALID_ESCAPE = -6
+let literal FD_ERR_INVALID_NUMBER = -7
+let literal FD_ERR_TAG_MISMATCH = -8
+let literal FD_ERR_SEALED_TABLE = -9
+
+// Proof-first error code disjointness (0 runtime ops)
+prove fd_err_codes_distinct =
+    ensure (FD_OK = 0 && FD_ERR_SYNTAX < 0 && FD_ERR_EOF < FD_ERR_SYNTAX && FD_ERR_OVERFLOW < FD_ERR_EOF && FD_ERR_SEALED_TABLE < FD_ERR_TAG_MISMATCH)
+
+// ASCII predicates
+let fdIsDigit (b: int) : bool = b >= 48 && b <= 57
+
+let fdIsHexDigit (b: int) : bool =
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+
+let fdHexVal (b: int) : int =
+    ensure fun r -> 0 <= r && r <= 15
+    if b >= 48 && b <= 57 then b - 48
+    elif b >= 65 && b <= 70 then b - 55
+    elif b >= 97 && b <= 102 then b - 87
+    else 0
+
+let fdIsWs (b: int) : bool =
+    b = 32 || b = 9 || b = 10 || b = 13
+
+let fdIsInlineWs (b: int) : bool =
+    b = 32 || b = 9
+
+let fdIsBareKeyChar (b: int) : bool =
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b = 45 || b = 95
+
+let fdIsXmlNameStart (b: int) : bool =
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b = 95 || b = 58
+
+let fdIsXmlNameChar (b: int) : bool =
+    fdIsXmlNameStart b || (b >= 48 && b <= 57) || b = 45 || b = 46
+
+/// Copy string bytes into a fresh Pure-NTU `int array` (1 byte per element, 0..255).
+let fdStrToBytes (s: string) : int array =
+    let n = s.Length
+    let buf : int array = Array.zeroCreate (if n > 0 then n else 1)
+    let mutable i = 0
+    while i < n do
+        invariant (0 <= i && i <= n)
+        decreases (n - i)
+        buf.[i] <- int s.[i]
+        i <- i + 1
+    buf
+
+/// Convert slice `buf.[off .. off + len - 1]` into a `string` (safe clamping).
+let fdSliceToStr (buf: int array) (off: int) (len: int) : string =
+    if len <= 0 || off < 0 || off + len > buf.Length then ""
+    else
+        let tmp : int array = Array.zeroCreate len
+        Array.blit buf off tmp 0 len
+        String.fromBytes tmp
+
+/// Compare two byte slices for exact byte equality.
+let fdBytesEq (a: int array) (ao: int) (al: int) (b: int array) (bo: int) (bl: int) : bool =
+    if al <> bl || al < 0 || ao < 0 || bo < 0 || ao + al > a.Length || bo + bl > b.Length then false
+    else
+        let mutable i = 0
+        let mutable eq = true
+        while i < al && eq do
+            invariant (0 <= i && i <= al)
+            decreases (al - i)
+            if a.[ao + i] <> b.[bo + i] then eq <- false
+            i <- i + 1
+        eq
+
+/// Compare byte slice `buf.[off .. off + len - 1]` against string literal `lit`.
+let fdBytesEqStr (buf: int array) (off: int) (len: int) (lit: string) : bool =
+    let n = lit.Length
+    if len <> n || off < 0 || off + len > buf.Length then false
+    else
+        let mutable i = 0
+        let mutable eq = true
+        while i < n && eq do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            if buf.[off + i] <> int lit.[i] then eq <- false
+            i <- i + 1
+        eq
+
+/// Check whether `buf` at `pos` starts with string literal `lit` within `[0 .. srcLen)`.
+let fdStartsWithStr (buf: int array) (pos: int) (srcLen: int) (lit: string) : bool =
+    let n = lit.Length
+    if pos < 0 || pos + n > srcLen || pos + n > buf.Length then false
+    else
+        let mutable i = 0
+        let mutable ok = true
+        while i < n && ok do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            if buf.[pos + i] <> int lit.[i] then ok <- false
+            i <- i + 1
+        ok
+
+/// FNV-1a 64-bit hash over byte slice (for deterministic parity checks & key hashing).
+let fdFnv1aSlice (buf: int array) (off: int) (len: int) : int =
+    let mutable h = -3750763034362895579
+    if off >= 0 && len > 0 && off + len <= buf.Length then
+        let mutable i = 0
+        while i < len do
+            invariant (0 <= i && i <= len)
+            decreases (len - i)
+            h <- (h ^^^ (buf.[off + i] &&& 255)) * 1099511628211
+            i <- i + 1
+    h
+
+/// Skip whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`) — O(1) non-ws fast path + PHG-inferred 32/16-wide byte SIMD!
+let fdSkipWs (buf: int array) (startPos: int) (srcLen: int) : int =
+    require (srcLen >= 0 && srcLen <= buf.Length)
+    ensure fun r -> 0 <= r && r <= srcLen
+    let mutable p = if startPos < 0 then 0 elif startPos > srcLen then srcLen else startPos
+    if p < srcLen && buf.[p] > 32 then p
+    else
+        while p < srcLen && (buf.[p] = 32 || buf.[p] = 9 || buf.[p] = 10 || buf.[p] = 13) do
+            invariant (0 <= p && p <= srcLen)
+            decreases (srcLen - p)
+            p <- p + 1
+        p
+
+/// Skip horizontal inline whitespace (`' '`, `'\t'`) — O(1) non-ws fast path + PHG-inferred 32/16-wide byte SIMD!
+let fdSkipInlineWs (buf: int array) (startPos: int) (srcLen: int) : int =
+    require (srcLen >= 0 && srcLen <= buf.Length)
+    ensure fun r -> 0 <= r && r <= srcLen
+    let mutable p = if startPos < 0 then 0 elif startPos > srcLen then srcLen else startPos
+    if p < srcLen && buf.[p] <> 32 && buf.[p] <> 9 then p
+    else
+        while p < srcLen && (buf.[p] = 32 || buf.[p] = 9) do
+            invariant (0 <= p && p <= srcLen)
+            decreases (srcLen - p)
+            p <- p + 1
+        p
+
+/// Find first byte equal to `b0` in `[startPos .. endPos)` — PHG-inferred 32/16-wide packed-byte SIMD!
+let fdFindByte1 (buf: int array) (startPos: int) (endPos: int) (b0: int) : int =
+    require (endPos >= 0 && endPos <= buf.Length)
+    ensure fun r -> 0 <= r && r <= endPos
+    let mutable p = if startPos < 0 then 0 elif startPos > endPos then endPos else startPos
+    while p < endPos && buf.[p] <> b0 do
+        invariant (0 <= p && p <= endPos)
+        decreases (endPos - p)
+        p <- p + 1
+    p
+
+/// Find first byte equal to `b0` or `b1` in `[startPos .. endPos)` — PHG-inferred 32/16-wide packed-byte SIMD!
+let fdFindByte2 (buf: int array) (startPos: int) (endPos: int) (b0: int) (b1: int) : int =
+    require (endPos >= 0 && endPos <= buf.Length)
+    ensure fun r -> 0 <= r && r <= endPos
+    let mutable p = if startPos < 0 then 0 elif startPos > endPos then endPos else startPos
+    while p < endPos && buf.[p] <> b0 && buf.[p] <> b1 do
+        invariant (0 <= p && p <= endPos)
+        decreases (endPos - p)
+        p <- p + 1
+    p
+
+/// Find first byte equal to `b0`, `b1`, or `b2` in `[startPos .. endPos)` — PHG-inferred 32/16-wide packed-byte SIMD!
+let fdFindByte3 (buf: int array) (startPos: int) (endPos: int) (b0: int) (b1: int) (b2: int) : int =
+    require (endPos >= 0 && endPos <= buf.Length)
+    ensure fun r -> 0 <= r && r <= endPos
+    let mutable p = if startPos < 0 then 0 elif startPos > endPos then endPos else startPos
+    while p < endPos && buf.[p] <> b0 && buf.[p] <> b1 && buf.[p] <> b2 do
+        invariant (0 <= p && p <= endPos)
+        decreases (endPos - p)
+        p <- p + 1
+    p
+
+/// Find first byte equal to `b0`, `b1`, `b2`, or `b3` in `[startPos .. endPos)` — PHG-inferred 32/16-wide packed-byte SIMD!
+let fdFindByte4 (buf: int array) (startPos: int) (endPos: int) (b0: int) (b1: int) (b2: int) (b3: int) : int =
+    require (endPos >= 0 && endPos <= buf.Length)
+    ensure fun r -> 0 <= r && r <= endPos
+    let mutable p = if startPos < 0 then 0 elif startPos > endPos then endPos else startPos
+    while p < endPos && buf.[p] <> b0 && buf.[p] <> b1 && buf.[p] <> b2 && buf.[p] <> b3 do
+        invariant (0 <= p && p <= endPos)
+        decreases (endPos - p)
+        p <- p + 1
+    p
+
+/// Skip to end of current line (does not consume `\n`) — PHG-inferred 32/16-wide packed-byte SIMD!
+let fdSkipToEol (buf: int array) (startPos: int) (srcLen: int) : int =
+    require (srcLen >= 0 && srcLen <= buf.Length)
+    ensure fun r -> 0 <= r && r <= srcLen
+    let mutable p = if startPos < 0 then 0 elif startPos > srcLen then srcLen else startPos
+    while p < srcLen && buf.[p] <> 10 && buf.[p] <> 13 do
+        invariant (0 <= p && p <= srcLen)
+        decreases (srcLen - p)
+        p <- p + 1
+    p
+
+/// Scan plain unescaped JSON string run stopping at `"`, `\`, or control `< 0x20` — PHG-inferred 32/16-wide AVX2/SSE2 SIMD!
+let fdScanJsonPlainRun (buf: int array) (startPos: int) (srcLen: int) : int =
+    require (srcLen >= 0 && srcLen <= buf.Length)
+    ensure fun r -> 0 <= r && r <= srcLen
+    let mutable p = if startPos < 0 then 0 elif startPos > srcLen then srcLen else startPos
+    while p < srcLen && buf.[p] >= 32 && buf.[p] <> 34 && buf.[p] <> 92 do
+        invariant (0 <= p && p <= srcLen)
+        decreases (srcLen - p)
+        p <- p + 1
+    p
+
+// =========================================================================
+// Pooled Byte-Buffer Output Writer (Zero intermediate string allocations!)
+// =========================================================================
+
+let fdEmitByte (out: int array) (pos: int array) (b: int) : unit =
+    require (pos.Length >= 1)
+    let p = pos.[0]
+    if p >= 0 && p < out.Length then
+        out.[p] <- b &&& 255
+        pos.[0] <- p + 1
+
+let fdEmitStr (out: int array) (pos: int array) (s: string) : unit =
+    require (pos.Length >= 1)
+    let n = s.Length
+    let p = pos.[0]
+    if p >= 0 && n > 0 && p + n <= out.Length then
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            out.[p + i] <- int s.[i]
+            i <- i + 1
+        pos.[0] <- p + n
+
+let fdEmitSlice (out: int array) (pos: int array) (src: int array) (off: int) (len: int) : unit =
+    require (pos.Length >= 1)
+    let p = pos.[0]
+    if p >= 0 && len > 0 && off >= 0 && off + len <= src.Length && p + len <= out.Length then
+        Array.blit src off out p len
+        pos.[0] <- p + len
+
+/// Emit exact signed 64-bit integer decimal spelling (handles INT64_MIN `-9223372036854775808` safely!).
+let fdEmitInt (out: int array) (pos: int array) (v: int) : unit =
+    require (pos.Length >= 1)
+    if v = 0 then
+        fdEmitByte out pos 48
+    elif v = -9223372036854775807 - 1 then
+        fdEmitStr out pos "-9223372036854775808"
+    else
+        let mutable n = v
+        if n < 0 then
+            fdEmitByte out pos 45
+            n <- 0 - n
+        let startP = pos.[0]
+        let mutable k = 0
+        while n > 0 && k < 24 do
+            invariant (0 <= k && k <= 24)
+            decreases (24 - k)
+            fdEmitByte out pos (48 + (n % 10))
+            n <- n / 10
+            k <- k + 1
+        // Reverse written digits in-place inside `out` (zero allocation!)
+        let endP = pos.[0]
+        if startP >= 0 && endP <= out.Length && endP - startP > 1 then
+            let mutable lo = startP
+            let mutable hi = endP - 1
+            while lo < hi do
+                invariant (startP <= lo && lo <= endP && startP <= hi && hi < endP)
+                decreases (hi - lo)
+                let t = out.[lo]
+                out.[lo] <- out.[hi] &&& 255
+                out.[hi] <- t &&& 255
+                lo <- lo + 1
+                hi <- hi - 1
+
+/// Encode Unicode codepoint `cp` as UTF-8 bytes into `out.[pos.[0]..]`.
+let fdEmitUtf8 (out: int array) (pos: int array) (cp: int) : unit =
+    require (pos.Length >= 1)
+    if cp >= 0 && cp <= 127 then
+        fdEmitByte out pos cp
+    elif cp >= 128 && cp <= 2047 then
+        fdEmitByte out pos (192 ||| (cp >>> 6))
+        fdEmitByte out pos (128 ||| (cp &&& 63))
+    elif cp >= 2048 && cp <= 65535 then
+        fdEmitByte out pos (224 ||| (cp >>> 12))
+        fdEmitByte out pos (128 ||| ((cp >>> 6) &&& 63))
+        fdEmitByte out pos (128 ||| (cp &&& 63))
+    elif cp >= 65536 && cp <= 1114111 then
+        fdEmitByte out pos (240 ||| (cp >>> 18))
+        fdEmitByte out pos (128 ||| ((cp >>> 12) &&& 63))
+        fdEmitByte out pos (128 ||| ((cp >>> 6) &&& 63))
+        fdEmitByte out pos (128 ||| (cp &&& 63))
+
+/// Append slice `src.[off..off+len-1]` into text pool `pool` (meta slot `meta.[1]` = text bytes) and return offset.
+let fdPoolCopySlice (pool: int array) (poolPos: int array) (src: int array) (off: int) (len: int) : int =
+    require (poolPos.Length >= 1)
+    let p = poolPos.[0]
+    if len <= 0 then p
+    elif p >= 0 && off >= 0 && off + len <= src.Length && p + len <= pool.Length then
+        Array.blit src off pool p len
+        poolPos.[0] <- p + len
+        p
+    else -1
+
+/// Parse exact signed 64-bit integer from byte slice `[off .. off + len)`.
+/// Returns `1` on success (storing value in `outVal.[0]`), `0` on invalid syntax or overflow.
+let fdTryParseInt64Slice (buf: int array) (off: int) (len: int) (outVal: int array) : int =
+    require (outVal.Length >= 1)
+    if len <= 0 || off < 0 || off + len > buf.Length then 0
+    else
+        let mutable i = 0
+        let mutable isNeg = false
+        if buf.[off] = 45 then
+            isNeg <- true
+            i <- 1
+        elif buf.[off] = 43 then
+            i <- 1
+        if i >= len then 0
+        else
+            // Exact signed 64-bit overflow guard (handles INT64_MIN `-9223372036854775808` without per-digit division)
+            let cutoff = 922337203685477580
+            let cutLim = if isNeg then 8 else 7
+            let mutable acc = 0
+            let mutable ok = true
+            while i < len && ok do
+                invariant (0 <= i && i <= len)
+                let b = buf.[off + i]
+                if b < 48 || b > 57 then
+                    ok <- false
+                else
+                    let d = b - 48
+                    if acc > cutoff || (acc = cutoff && d > cutLim) then
+                        ok <- false
+                    else
+                        acc <- acc * 10 + d
+                        i <- i + 1
+            if not ok then 0
+            else
+                if isNeg then
+                    if acc = (-9223372036854775807 - 1) then outVal.[0] <- acc
+                    else outVal.[0] <- 0 - acc
+                else
+                    outVal.[0] <- acc
+                1

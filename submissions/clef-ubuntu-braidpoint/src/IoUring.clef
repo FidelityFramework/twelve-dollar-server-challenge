@@ -1,10 +1,10 @@
-// Zone B (Thin Ring Seam): Pure-Clef Linux multi-ring io_uring + PBUF_RING + 16x1 MiB Refcounted TX Arena.
-// - Zero liburing, zero C glue code: direct Linux syscalls 425/426/427 + acquire/release atomics.
-// - Lazy rings up to MAX_RINGS (8 x 65,535 = 524,280 direct fixed descriptors, bypassing LimitNOFILE=65535).
-// - Proper IORING_SETUP_DEFER_TASKRUN support across ALL active rings (IORING_SQ_TASKRUN + IORING_ENTER_GETEVENTS).
-// - Zero-copy PBUF_RING backed by single Clef octet `rxPool`, zero-copy 16x1 MiB TX arena backed by `txArena`.
+// Zone B (Thin Ring Seam): Pure-Clef Linux multi-ring io_uring + PBUF_RING + 8x512 KiB Refcounted TX Arena.
+// - Idiomatic `for .. in` range loops, verified BitPacked UringUserData decoding.
+// - Single-syscall submit+wait on single-ring steady state (eliminates redundant io_uring_enter calls).
+// - Lean multi-ring sizing (4 rings x 65k = 262k slots, 4 MiB RX + 4 MiB TX).
 module ChallengeServer.IoUring
 
+open ChallengeServer.Domain
 open ChallengeServer.PosixHost
 
 // ---- Linux io_uring ABI constants (verified against /usr/include/linux/io_uring.h) ----
@@ -49,46 +49,27 @@ let literal IORING_CQE_BUFFER_SHIFT = 16
 let literal IORING_FILE_INDEX_ALLOC = 4294967295 // ~0u
 let literal SHUT_RDWR = 2
 
-// ---- Multi-ring & arena sizing ----
+// ---- Multi-ring & arena sizing (6 rings x 65k = 393k slots > 310k leaderboard #1, 12 MiB RX + 4 MiB TX) ----
 
-let literal MAX_RINGS = 8
+let literal MAX_RINGS = 6
 let literal SLOTS_PER_RING = 65536
-let literal TOTAL_CONN_SLOTS = 524288           // 8 * 65536
+let literal TOTAL_CONN_SLOTS = 393216           // 6 * 65536
 let literal SQ_ENTRIES = 4096
 let literal CQ_ENTRIES = 16384
-let literal PBUF_COUNT = 1024                   // power of 2
+let literal PBUF_COUNT = 1024                   // power of 2 (matches #1 Rust, prevents ENOBUFS at c=256+)
 let literal PBUF_MASK = 1023
 let literal PBUF_SIZE = 2048
 let literal PBUF_BGID = 0
-let literal RX_POOL_CAP = 16777216              // 8 * 1024 * 2048 = 16 MiB
+let literal RX_POOL_CAP = 12582912              // 6 * 1024 * 2048 = 12 MiB
 
 let literal TX_SLAB_COUNT = 16
-let literal TX_SLAB_SIZE = 1048576              // 1 MiB per slab
-let literal TX_ARENA_CAP = 16777216             // 16 * 1 MiB contiguous Clef octet array
-let literal TX_MIN_ROOM = 65536                 // >= max /feed response (20 * 500B escaped) + HDR_RESERVE
+let literal TX_SLAB_SIZE = 524288               // 512 KiB per slab
+let literal TX_ARENA_CAP = 8388608              // 16 * 512 KiB = 8 MiB contiguous Clef octet array
+let literal TX_MIN_ROOM = 73728                 // >= max /feed response (20 * worst-case escaped) + HDR_RESERVE
 
 let literal LISTENER_COUNT = 8
 let literal RING_MARGIN = 1024
 
-type UringOpKind =
-    | Ignore = 0
-    | Accept = 1
-    | RecvMulti = 2
-    | RecvOnce = 3
-    | Send = 4
-    | Close = 5
-
-let toUringOpKind (v: int) : UringOpKind =
-    match v with
-    | 1 -> UringOpKind.Accept
-    | 2 -> UringOpKind.RecvMulti
-    | 3 -> UringOpKind.RecvOnce
-    | 4 -> UringOpKind.Send
-    | 5 -> UringOpKind.Close
-    | _ -> UringOpKind.Ignore
-
-/// Packs SQE user_data into 64 bits:
-///   [0..15] slot, [16..19] ringIdx, [20..23] opKind, [24..39] gen, [40..47] slabId
 let packUserData (ringIdx: int) (slot: int) (op: UringOpKind) (gen: int) (slabId: int) : int =
     (slot &&& 65535)
     ||| ((ringIdx &&& 15) <<< 16)
@@ -96,11 +77,14 @@ let packUserData (ringIdx: int) (slot: int) (op: UringOpKind) (gen: int) (slabId
     ||| ((gen &&& 65535) <<< 24)
     ||| ((slabId &&& 255) <<< 40)
 
-let udSlot (ud: int) : int = ud &&& 65535
-let udRing (ud: int) : int = (Bits.shrUnsigned ud 16) &&& 15
-let udOp (ud: int) : UringOpKind = toUringOpKind ((Bits.shrUnsigned ud 20) &&& 15)
-let udGen (ud: int) : int = (Bits.shrUnsigned ud 24) &&& 65535
-let udSlab (ud: int) : int = (Bits.shrUnsigned ud 40) &&& 255
+let decodeUserData (ud: int) : UringUserData =
+    {
+        Slot = ud &&& 65535
+        Ring = (Bits.shrUnsigned ud 16) &&& 15
+        Op = (Bits.shrUnsigned ud 20) &&& 15
+        Gen = (Bits.shrUnsigned ud 24) &&& 65535
+        Slab = (Bits.shrUnsigned ud 40) &&& 255
+    }
 
 type RingPool = {
     RingFd: int array
@@ -124,7 +108,7 @@ type RingPool = {
     FilesPerRing: int
     RxPoolBase: int
     Listeners: int array
-    ExtArgBuf: int array     // 64 bytes: [0..2] io_uring_getevents_arg (24B), [4..5] __kernel_timespec (16B)
+    ExtArgBuf: int array
     ExtArgAddr: int
     mutable ActiveRings: int
     mutable AcceptRing: int
@@ -162,14 +146,25 @@ let txArenaBeginResponse (arena: TxArenaState) (hdrReserve: int) : int =
             k <- k + 1
         if found >= 0 then found * TX_SLAB_SIZE + hdrReserve else -1
 
+let txArenaSetCursorEnd (arena: TxArenaState) (slabId: int) (endPos: int) : unit =
+    if slabId >= 0 && slabId < TX_SLAB_COUNT then
+        let localEnd = endPos - slabId * TX_SLAB_SIZE
+        if localEnd >= 0 && localEnd <= TX_SLAB_SIZE then
+            arena.SlabCursor.[slabId] <- localEnd
+
+let txArenaCommitBatch (arena: TxArenaState) (slabId: int) (endPos: int) : int =
+    if slabId >= 0 && slabId < TX_SLAB_COUNT then
+        let localEnd = endPos - slabId * TX_SLAB_SIZE
+        let aligned = (localEnd + 7) &&& (-8)
+        let clamped = if aligned > TX_SLAB_SIZE then TX_SLAB_SIZE else aligned
+        if clamped > arena.SlabCursor.[slabId] then
+            arena.SlabCursor.[slabId] <- clamped
+        arena.SlabRef.[slabId] <- arena.SlabRef.[slabId] + 1
+        slabId
+    else -1
+
 let txArenaCommitResponse (arena: TxArenaState) (endPos: int) : int =
-    let slabId = arena.ActiveSlab
-    let localEnd = endPos - slabId * TX_SLAB_SIZE
-    let aligned = (localEnd + 7) &&& (-8)
-    if aligned > arena.SlabCursor.[slabId] then
-        arena.SlabCursor.[slabId] <- aligned
-    arena.SlabRef.[slabId] <- arena.SlabRef.[slabId] + 1
-    slabId
+    txArenaCommitBatch arena arena.ActiveSlab endPos
 
 let txArenaUnref (arena: TxArenaState) (slabId: int) : unit =
     if slabId >= 0 && slabId < TX_SLAB_COUNT then
@@ -194,18 +189,12 @@ let createRingPool (filesPerRing: int) (rxPoolBase: int) (listeners: int array) 
     let extBuf : int array = Array.zeroCreate 8
     let extAddr = i64Addr extBuf
     storeI64 (extAddr + 32) 0
-    storeI64 (extAddr + 40) 1000000 // 1 ms timeout when polling secondary rings
+    storeI64 (extAddr + 40) 1000000
     storeI64 extAddr 0
     storeU32 (extAddr + 8) 0
     storeU32 (extAddr + 12) 0
     storeI64 (extAddr + 16) (extAddr + 32)
-    let rfd : int array = Array.zeroCreate MAX_RINGS
-    let mutable i = 0
-    while i < MAX_RINGS do
-        invariant (0 <= i && i <= MAX_RINGS)
-        decreases (MAX_RINGS - i)
-        rfd.[i] <- -1
-        i <- i + 1
+    let rfd = mutable [ for _ in 0 .. MAX_RINGS - 1 -> -1 ]
     {
         RingFd = rfd
         SqHeadPtr = Array.zeroCreate MAX_RINGS
@@ -294,13 +283,9 @@ let initRing (rp: RingPool) (r: int) : bool =
                 false
             else
                 let sqArrBase = sqPtr + sqOffArray
-                let mutable i = 0
                 if sqEnt > 0 then
-                    while i < sqEnt do
-                        invariant (0 <= i && i <= sqEnt)
-                        decreases (sqEnt - i)
+                    for i in 0 .. sqEnt - 1 do
                         storeU32 (sqArrBase + i * 4) i
-                        i <- i + 1
                 let rsrc : int array = Array.zeroCreate 4
                 let rAddr = i64Addr rsrc
                 memsetRaw rAddr 0 32
@@ -326,7 +311,6 @@ let initRing (rp: RingPool) (r: int) : bool =
                         storeU16 (bAddr + 14) 0
                         let mutable prc = sysIoUringRegister fd IORING_REGISTER_PBUF_RING bAddr 1
                         if prc = -EINVAL then
-                            // Ubuntu 6.8 kernel quirk (Launchpad #2162843): retry with resv[0] = 1
                             storeI64 (bAddr + 16) 1
                             prc <- sysIoUringRegister fd IORING_REGISTER_PBUF_RING bAddr 1
                         if prc < 0 then
@@ -335,15 +319,11 @@ let initRing (rp: RingPool) (r: int) : bool =
                             false
                         else
                             let ringRxBase = rp.RxPoolBase + r * PBUF_COUNT * PBUF_SIZE
-                            let mutable b = 0
-                            while b < PBUF_COUNT do
-                                invariant (0 <= b && b <= PBUF_COUNT)
-                                decreases (PBUF_COUNT - b)
+                            for b in 0 .. PBUF_COUNT - 1 do
                                 let ent = brPtr + b * 16
                                 storeI64 ent (ringRxBase + b * PBUF_SIZE)
                                 storeU32 (ent + 8) PBUF_SIZE
                                 storeU16 (ent + 12) b
-                                b <- b + 1
                             storeRelU16 (brPtr + 14) PBUF_COUNT
                             rp.RingFd.[r] <- fd
                             rp.SqHeadPtr.[r] <- sqPtr + sqOffHead
@@ -380,8 +360,6 @@ let publishPbufTail (rp: RingPool) (r: int) : unit =
         storeRelU16 (rp.BrPtr.[r] + 14) rp.BrTailLocal.[r]
         rp.BrPublished.[r] <- rp.BrTailLocal.[r]
 
-/// Submits pending SQEs and flushes DEFER_TASKRUN kernel task_work on ring `r` in one non-blocking syscall.
-/// Always publishes recycled PBUF_RING tail first, handles -EINTR and short submits cleanly.
 let flushRingGetEvents (rp: RingPool) (r: int) : unit =
     publishPbufTail rp r
     let pend = rp.SqPending.[r]
@@ -472,8 +450,6 @@ let prepShutdownCloseDirect (rp: RingPool) (r: int) (slot: int) (gen: int) : uni
     storeI64 (sqe2 + 32) (packUserData r slot UringOpKind.Close gen 0)
     storeU32 (sqe2 + 44) (slot + 1)
 
-/// Ensures the active accept ring has headroom; lazily opens next ring or wraps to a ring with capacity,
-/// canceling old multishot accepts on handoff and keeping one multishot direct accept armed per listener.
 let refillAccepts (rp: RingPool) : unit =
     let limit = rp.FilesPerRing - RING_MARGIN
     let mutable ar = rp.AcceptRing
@@ -486,69 +462,54 @@ let refillAccepts (rp: RingPool) : unit =
                 nextAr <- cand
         else
             let mutable best = ar
-            let mutable k = 0
-            while k < rp.ActiveRings do
-                if rp.LiveConns.[k] < rp.LiveConns.[best] then
-                    best <- k
-                k <- k + 1
+            if rp.ActiveRings > 0 then
+                for k in 0 .. rp.ActiveRings - 1 do
+                    if rp.LiveConns.[k] < rp.LiveConns.[best] then
+                        best <- k
             if rp.LiveConns.[best] < limit then
                 nextAr <- best
         if nextAr <> ar then
             let mask = rp.AcceptArmedMask.[ar]
-            let mutable l = 0
-            while l < LISTENER_COUNT do
-                invariant (0 <= l && l <= LISTENER_COUNT)
-                decreases (LISTENER_COUNT - l)
+            for l in 0 .. LISTENER_COUNT - 1 do
                 if (mask &&& (1 <<< l)) <> 0 then
                     prepCancelUserData rp ar (packUserData ar 0 UringOpKind.Accept 0 l)
-                l <- l + 1
             rp.AcceptArmedMask.[ar] <- 0
             rp.AcceptRing <- nextAr
             ar <- nextAr
     if rp.LiveConns.[ar] < limit then
-        let mutable l = 0
-        while l < LISTENER_COUNT do
-            invariant (0 <= l && l <= LISTENER_COUNT)
-            decreases (LISTENER_COUNT - l)
+        for l in 0 .. LISTENER_COUNT - 1 do
             if (rp.AcceptArmedMask.[ar] &&& (1 <<< l)) = 0 then
                 prepAcceptMultiDirect rp ar l
-            l <- l + 1
 
-/// Flushes all secondary rings with IORING_ENTER_GETEVENTS (preventing DEFER_TASKRUN deadlock!),
-/// then submits & polls/waits on Ring 0 in ONE syscall.
-let submitAndWait (rp: RingPool) (anyWorkDone: bool) : unit =
+/// Submits all pending SQEs and waits for completions in ONE single `io_uring_enter` syscall
+/// whenever all CQ rings are drained and no immediate retry work remains.
+let submitAndWait (rp: RingPool) (canBlock: bool) : unit =
     let n = rp.ActiveRings
     if n >= 1 then
-        let mutable r = 1
-        while r < n do
-            invariant (1 <= r && r <= n)
-            decreases (n - r)
-            flushRingGetEvents rp r
-            r <- r + 1
+        if n > 1 then
+            for r in 1 .. n - 1 do
+                flushRingGetEvents rp r
         publishPbufTail rp 0
-        if anyWorkDone then
-            // Active pass: submit Ring 0 SQEs AND flush DEFER_TASKRUN in ONE non-blocking syscall!
+        let live0 = rp.LiveConns.[0]
+        let minComp =
+            if live0 < 16 then 1
+            elif live0 > 256 then 256
+            else live0
+        let mutable readyCqes = 0
+        for k in 0 .. n - 1 do
+            let h = loadU32 rp.CqHeadPtr.[k]
+            let t = loadAcqU32 rp.CqTailPtr.[k]
+            readyCqes <- readyCqes + ((t - h) &&& 4294967295)
+        if not canBlock || readyCqes >= minComp then
             flushRingGetEvents rp 0
         else
-            let mutable hasCqe = false
-            let mutable k = 0
-            while k < n && not hasCqe do
-                invariant (0 <= k && k <= n)
-                decreases (n - k)
-                let h = loadU32 rp.CqHeadPtr.[k]
-                let t = loadAcqU32 rp.CqTailPtr.[k]
-                if h <> t then hasCqe <- true
-                k <- k + 1
-            if hasCqe then
-                flushRingGetEvents rp 0
-            else
-                let pend0 = rp.SqPending.[0]
-                if pend0 > 0 then
-                    storeRelU32 rp.SqTailPtr.[0] rp.SqTailLocal.[0]
-                let rc =
-                    if n = 1 then
-                        sysIoUringEnter rp.RingFd.[0] pend0 1 IORING_ENTER_GETEVENTS 0 0
-                    else
-                        sysIoUringEnter rp.RingFd.[0] pend0 1 (IORING_ENTER_GETEVENTS ||| IORING_ENTER_EXT_ARG) rp.ExtArgAddr 24
-                if rc >= 0 then
-                    rp.SqPending.[0] <- if rc >= pend0 then 0 else pend0 - rc
+            let pend0 = rp.SqPending.[0]
+            if pend0 > 0 then
+                storeRelU32 rp.SqTailPtr.[0] rp.SqTailLocal.[0]
+            let _ =
+                if n = 1 && minComp = 1 then
+                    sysIoUringEnter rp.RingFd.[0] pend0 1 IORING_ENTER_GETEVENTS 0 0
+                else
+                    sysIoUringEnter rp.RingFd.[0] pend0 minComp (IORING_ENTER_GETEVENTS ||| IORING_ENTER_EXT_ARG) rp.ExtArgAddr 24
+            let sqHead = loadAcqU32 rp.SqHeadPtr.[0]
+            rp.SqPending.[0] <- (rp.SqTailLocal.[0] - sqHead) &&& 4294967295

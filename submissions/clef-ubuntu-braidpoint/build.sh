@@ -58,7 +58,17 @@ if [[ ! -f "$SCRIPT_DIR/build/sqlite/libsqlite3.a" ]]; then
             echo "ERROR: SQLite amalgamation sha256 mismatch: got $actual" >&2
             exit 1
         fi
-        unzip -oj "$SCRIPT_DIR/build/sqlite/sqlite.zip" '*/sqlite3.c' '*/sqlite3.h' -d "$SCRIPT_DIR/build/sqlite"
+        unzip -oj "$SCRIPT_DIR/build/sqlite/sqlite.zip" '*/sqlite3.c' '*/sqlite3.h' -d "$SCRIPT_DIR/build/sqlite" || true
+        if [[ ! -f "$SCRIPT_DIR/build/sqlite/sqlite3.c" ]] && command -v python3 >/dev/null 2>&1; then
+            python3 - "$SCRIPT_DIR/build/sqlite/sqlite.zip" "$SCRIPT_DIR/build/sqlite" <<'PY'
+import sys, zipfile, os
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    for n in zf.namelist():
+        if n.endswith("sqlite3.c") or n.endswith("sqlite3.h"):
+            with open(os.path.join(sys.argv[2], os.path.basename(n)), "wb") as f:
+                f.write(zf.read(n))
+PY
+        fi
         SRC_C="$SCRIPT_DIR/build/sqlite/sqlite3.c"
     fi
 

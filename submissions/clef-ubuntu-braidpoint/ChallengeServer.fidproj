@@ -1,6 +1,6 @@
 [package]
 name = "ChallengeServer"
-version = "0.3.0"
+version = "0.4.0"
 
 [compilation]
 target = "executable"
@@ -9,6 +9,7 @@ target = "executable"
 word_size = 64
 
 [dependencies]
+Fidelity.Data = { path = "deps/Fidelity.Data/Fidelity.Data.fidproj" }
 Fidelity.SQLite = { path = "bindings/Fidelity.SQLite/Fidelity.SQLite.fidproj" }
 
 [build]
@@ -17,7 +18,6 @@ sources = [
     "src/Domain.clef",
     "src/UtcClock.clef",
     "src/Crypto.clef",
-    "src/Json.clef",
     "src/Http.clef",
     "src/PosixHost.clef",
     "src/Checkpointer.clef",

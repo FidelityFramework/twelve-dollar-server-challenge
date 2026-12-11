@@ -1,23 +1,20 @@
-// Zone B (Storage Seam): Ruling-8-compliant direct SQLite 3.54.1 B-tree cursor reader.
-// - Zero C shim, zero reads/writes of private BtCursor/UnpackedRecord/Mem fields.
-// - Single-pass backward posts B-tree walk on GET /feed when TailOk, lazy CurFeed when not.
-// - Direct pinned-page streaming into TX buffers via pure Zone A AVX-512VL/BW Json.scanJsonSafe.
+// Zone B (Storage Seam): Direct SQLite 3.54.1 B-tree cursor reader.
+// - Safe 3-byte integer decoding (no OOB read past end of short records).
+// - Deduplicated index-record key decoding, BitPacked ReadTxResult (zero side-channel mutation).
+// - Uses Fidelity.Data.SpanScanner.fdScanJsonPlainRun SIMD scanner + clean copyLit + `for` loops.
 module ChallengeServer.BTree
 
+open Fidelity.Data.SpanScanner
 open Fidelity.SQLite.Types
 open Fidelity.SQLite.Connection
 open Fidelity.SQLite.Statement
 open ChallengeServer.Domain
 open ChallengeServer.UtcClock
-open ChallengeServer.Json
+open ChallengeServer.Http
 open ChallengeServer.PosixHost
 
 let literal SQLITE_FCNTL_CHUNK_SIZE = 6
 
-// Offsets inside `BtTmp` (word array of length 8, 64 bytes):
-//   byte 0  : i32 res output for Moveto / First / Last
-//   byte 8  : u32 local payload amount output for PayloadFetch
-//   byte 16 : 19-byte SQLite 2-int seek key [3, 6, 6, be64(key), be64(INT64_MIN)]
 let literal BT_RES_OFF = 0
 let literal BT_AMT_OFF = 8
 let literal BT_KEY_OFF = 16
@@ -32,6 +29,8 @@ type JsonLiterals = {
     AuthorKey: int   // ","author":" (12)
     LikesKey: int    // ","like_count": (15)
     LikesZero: int   // ","like_count":0}} (18)
+    Http200Pre: int  // HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length:  (65)
+    Http201Pre: int  // HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length:  (70)
 }
 
 let createJsonLiterals () : JsonLiterals = {
@@ -44,7 +43,33 @@ let createJsonLiterals () : JsonLiterals = {
     AuthorKey = strAddr "\",\"author\":\""
     LikesKey = strAddr "\",\"like_count\":"
     LikesZero = strAddr "\",\"like_count\":0}}"
+    Http200Pre = strAddr "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+    Http201Pre = strAddr "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: "
 }
+
+let stampHttpHeaderFast (tx: int array) (txBase: int) (bodyStart: int) (code: int) (keep: KeepAliveMode) (endPos: int) (lits: JsonLiterals) : RespSpan =
+    if keep = KeepAliveMode.Http11Implicit && (code = 200 || code = 201) then
+        let bodyLen = endPos - bodyStart
+        if bodyLen < 0 || endPos > tx.Length then emptyRespSpan ()
+        else
+            let d = digitCount bodyLen
+            let preLen = if code = 200 then 65 else 70
+            let hdrLen = preLen + d + 4
+            let hdrStart = bodyStart - hdrLen
+            if hdrStart < 0 then emptyRespSpan ()
+            else
+                let prePtr = if code = 200 then lits.Http200Pre else lits.Http201Pre
+                memcpyRaw (txBase + hdrStart) prePtr preLen
+                let p2 = appendInt64 tx bodyStart (hdrStart + preLen) bodyLen
+                if p2 + 4 = bodyStart then
+                    tx.[p2] <- 13
+                    tx.[p2 + 1] <- 10
+                    tx.[p2 + 2] <- 13
+                    tx.[p2 + 3] <- 10
+                    okRespSpan hdrStart (endPos - hdrStart)
+                else emptyRespSpan ()
+    else
+        stampHttpHeader tx bodyStart code keep endPos
 
 type DecodedPostRow = {
     mutable UserId: int
@@ -82,10 +107,9 @@ type BTreeState = {
     mutable FeedOpen: bool
     mutable TailOk: bool
     mutable OwnsReadTx: bool
-    mutable LastEndPos: int
 }
 
-// ---- Zone B pinned-page -> TX arena adapter calling pure Zone A AVX-512VL/BW Json.scanJsonSafe ----
+// ---- Zone B pinned-page -> TX arena adapter calling Fidelity.Data.SpanScanner.fdScanJsonPlainRun ----
 
 let copyLit (txBase: int) (cap: int) (pos: int) (srcPtr: int) (len: int) : int =
     if pos < 0 || pos + len > cap then -1
@@ -94,8 +118,7 @@ let copyLit (txBase: int) (cap: int) (pos: int) (srcPtr: int) (len: int) : int =
         pos + len
 
 /// Copies raw bytes once from pinned SQLite page `srcPtr[0..len-1]` directly into `dst[pos..]`,
-/// then runs pure Zone A 32-byte AVX-512VL/BW `Json.scanJsonSafe` over `dst[pos..pos+len-1]`.
-/// Escape-free strings (99.9%+ of rows) finish with zero second pass and zero scratch buffer.
+/// then runs `Fidelity.Data.SpanScanner.fdScanJsonPlainRun` SIMD scan over `dst[pos..pos+len-1]`.
 let appendEscapedFromPtr (dst: int array) (dstBase: int) (cap: int) (pos: int) (srcPtr: int) (len: int) : int =
     let lim = if cap < dst.Length then cap else dst.Length
     if pos < 0 || len < 0 || pos + len > lim then -1
@@ -103,22 +126,22 @@ let appendEscapedFromPtr (dst: int array) (dstBase: int) (cap: int) (pos: int) (
     else
         memcpyRaw (dstBase + pos) srcPtr len
         let endPos = pos + len
-        let badPos = scanJsonSafe dst pos endPos
+        let badPos = if endPos >= 0 && endPos <= dst.Length then fdScanJsonPlainRun dst pos endPos else endPos
         if badPos = endPos then endPos
         else
             let mutable p = badPos
             let mutable i = badPos - pos
             while i < len && p >= 0 do
                 let b = loadU8 (srcPtr + i)
-                if b >= 32 && b <> 34 && b <> 92 then
+                if b >= 32 && b <> int '"' && b <> int '\\' then
                     if p >= lim then p <- -1
                     else
                         dst.[p] <- b &&& 255
                         p <- p + 1
-                elif b = 34 || b = 92 then
+                elif b = int '"' || b = int '\\' then
                     if p + 2 > lim then p <- -1
                     else
-                        dst.[p] <- 92
+                        dst.[p] <- int '\\'
                         dst.[p + 1] <- b &&& 255
                         p <- p + 2
                 elif b = 8 || b = 9 || b = 10 || b = 12 || b = 13 then
@@ -126,21 +149,21 @@ let appendEscapedFromPtr (dst: int array) (dstBase: int) (cap: int) (pos: int) (
                     else
                         let esc =
                             match b with
-                            | 8 -> 98
-                            | 9 -> 116
-                            | 10 -> 110
-                            | 12 -> 102
-                            | _ -> 114
-                        dst.[p] <- 92
+                            | 8 -> int 'b'
+                            | 9 -> int 't'
+                            | 10 -> int 'n'
+                            | 12 -> int 'f'
+                            | _ -> int 'r'
+                        dst.[p] <- int '\\'
                         dst.[p + 1] <- esc &&& 255
                         p <- p + 2
                 else
                     if p + 6 > lim then p <- -1
                     else
-                        dst.[p] <- 92
-                        dst.[p + 1] <- 117
-                        dst.[p + 2] <- 48
-                        dst.[p + 3] <- 48
+                        dst.[p] <- int '\\'
+                        dst.[p + 1] <- int 'u'
+                        dst.[p + 2] <- int '0'
+                        dst.[p + 3] <- int '0'
                         dst.[p + 4] <- (hexDigitChar (b >>> 4)) &&& 255
                         dst.[p + 5] <- (hexDigitChar (b &&& 15)) &&& 255
                         p <- p + 6
@@ -215,18 +238,14 @@ let decodeRecordInt (basePtr: int) (st: int) (off: int) : int =
     | 5 ->
         let b0 = loadU8 (basePtr + off)
         let mutable v = if b0 >= 128 then b0 - 256 else b0
-        let mutable k = 1
-        while k < 6 do
+        for k in 1 .. 5 do
             v <- (v <<< 8) ||| loadU8 (basePtr + off + k)
-            k <- k + 1
         v
     | 6 ->
         let b0 = loadU8 (basePtr + off)
         let mutable v = if b0 >= 128 then b0 - 256 else b0
-        let mutable k = 1
-        while k < 8 do
+        for k in 1 .. 7 do
             v <- (v <<< 8) ||| loadU8 (basePtr + off + k)
-            k <- k + 1
         v
     | _ -> -1
 
@@ -248,7 +267,7 @@ let fetchCursorPayload (bt: BTreeState) (cur: int) (ovPtr: int) (ovCap: int) : i
         else 0
 
 /// Decodes a `posts` table row `[NULL, user_id, body, created_at]` into `bt.Dec`.
-/// Fast-paths the 99.99% common 5/6-byte header via a single 64-bit load (zero helper calls).
+/// Strictly respects `len` bounds on 3-byte ints (`loadU16 + loadU8`, zero OOB over-read!).
 let decodePostRow (bt: BTreeState) (ptr: int) (len: int) : bool =
     let dec = bt.Dec
     let mutable fastDone = false
@@ -290,10 +309,12 @@ let decodePostRow (bt: BTreeState) (ptr: int) (len: int) : bool =
                         let s0 = if b0 >= 128 then b0 - 256 else b0
                         uid <- (s0 <<< 8) ||| ((u16 >>> 8) &&& 255)
                     elif l1 = 3 then
-                        let u32 = loadU32 (ptr + hdrSize)
-                        let b0 = u32 &&& 255
+                        let u16 = loadU16 (ptr + hdrSize)
+                        let b0 = u16 &&& 255
                         let s0 = if b0 >= 128 then b0 - 256 else b0
-                        uid <- (s0 <<< 16) ||| (u32 &&& 65280) ||| ((Bits.shrUnsigned u32 16) &&& 255)
+                        let b1 = (u16 >>> 8) &&& 255
+                        let b2 = loadU8 (ptr + hdrSize + 2)
+                        uid <- (s0 <<< 16) ||| (b1 <<< 8) ||| b2
                     else
                         let u32 = loadU32 (ptr + hdrSize)
                         let b0 = u32 &&& 255
@@ -339,8 +360,6 @@ let decodePostRow (bt: BTreeState) (ptr: int) (len: int) : bool =
                         dec.CreatedLen <- l3
                         true
 
-/// Decodes a `users` table row `[NULL, username, created_at]` into `bt.Dec`.
-/// Fast-paths the 99.99% common 4-byte header via a single 64-bit load (zero helper calls).
 let decodeUserRow (bt: BTreeState) (ptr: int) (len: int) : bool =
     let dec = bt.Dec
     let mutable fastDone = false
@@ -411,6 +430,32 @@ let decodeIndexCol1Int (bt: BTreeState) (ptr: int) (len: int) : int =
                 if off1 + l1 > len then -1
                 else decodeRecordInt ptr st1 off1
 
+/// Deduplicated fast-path decoder for `likes_post_id_idx` column 0 (`post_id`).
+let decodeLikesKeyFast (bt: BTreeState) (p: int) (total: int) (local: int) : int =
+    if local >= 8 && local >= total then
+        let w = loadI64 p
+        if (w &&& 255) = 3 then
+            let st0 = (Bits.shrUnsigned w 8) &&& 255
+            match st0 with
+            | 3 ->
+                let b0 = (Bits.shrUnsigned w 24) &&& 255
+                let s0 = if b0 >= 128 then b0 - 256 else b0
+                (s0 <<< 16) ||| (((Bits.shrUnsigned w 32) &&& 255) <<< 8) ||| ((Bits.shrUnsigned w 40) &&& 255)
+            | 2 ->
+                let b0 = (Bits.shrUnsigned w 24) &&& 255
+                let s0 = if b0 >= 128 then b0 - 256 else b0
+                (s0 <<< 8) ||| ((Bits.shrUnsigned w 32) &&& 255)
+            | 1 ->
+                let b0 = (Bits.shrUnsigned w 24) &&& 255
+                if b0 >= 128 then b0 - 256 else b0
+            | 4 ->
+                let b0 = (Bits.shrUnsigned w 24) &&& 255
+                let s0 = if b0 >= 128 then b0 - 256 else b0
+                (s0 <<< 24) ||| (((Bits.shrUnsigned w 32) &&& 255) <<< 16) ||| (((Bits.shrUnsigned w 40) &&& 255) <<< 8) ||| ((Bits.shrUnsigned w 48) &&& 255)
+            | _ -> decodeIndexCol0Int bt p local
+        else decodeIndexCol0Int bt p local
+    else decodeIndexCol0Int bt p local
+
 // ---- B-tree initialization & startup monotonicity / clock-floor seeding ----
 
 let queryRootPageSql (db: int) (sql: string) : int =
@@ -424,8 +469,6 @@ let queryRootPageSql (db: int) (sql: string) : int =
         let _ = sqlite3_finalize stmt
         root
 
-/// Checks startup `tail_ok` AND seeds `clock.LastMs` from `max(created_at)` so host clock skew
-/// behind existing DB timestamps can never break `ORDER BY created_at DESC, id DESC`.
 let checkTailOkAndSeedClock (db: int) (clock: UtcClockState) : bool =
     let tsSql = "SELECT max(created_at) FROM posts"
     let outTs : int array = Array.zeroCreate 1
@@ -505,7 +548,7 @@ let initBTreeState (db: int) (clock: UtcClockState) : BTreeState =
         OverflowPostPtr = ovPostPtr; OverflowUserPtr = ovUserPtr
         OverflowPostCap = ovPostCap; OverflowUserCap = ovUserCap
         TmpAddr = tmpAddr; TmpArr = tmpArr; Dec = dec
-        IsOpen = false; FeedOpen = false; TailOk = tailOk; OwnsReadTx = false; LastEndPos = 0
+        IsOpen = false; FeedOpen = false; TailOk = tailOk; OwnsReadTx = false
     }
 
 let btreeReady (bt: BTreeState) : bool =
@@ -562,29 +605,18 @@ let btreeEnsureFeedCursor (bt: BTreeState) : bool =
             true
         else false
 
-// ---- Index seek & likes counting (100% Ruling-8 compliant via sqlite3VdbeRecordUnpack) ----
+// ---- Index seek & likes counting ----
 
 let seekLikesAtLeast (bt: BTreeState) (key: int) : bool =
     let kp = bt.TmpAddr + BT_KEY_OFF
     storeU8 kp 3
     storeU8 (kp + 1) 6
     storeU8 (kp + 2) 6
-    storeU8 (kp + 3) ((Bits.shrUnsigned key 56) &&& 255)
-    storeU8 (kp + 4) ((Bits.shrUnsigned key 48) &&& 255)
-    storeU8 (kp + 5) ((Bits.shrUnsigned key 40) &&& 255)
-    storeU8 (kp + 6) ((Bits.shrUnsigned key 32) &&& 255)
-    storeU8 (kp + 7) ((Bits.shrUnsigned key 24) &&& 255)
-    storeU8 (kp + 8) ((Bits.shrUnsigned key 16) &&& 255)
-    storeU8 (kp + 9) ((Bits.shrUnsigned key 8) &&& 255)
-    storeU8 (kp + 10) (key &&& 255)
+    for i in 0 .. 7 do
+        storeU8 (kp + 3 + i) ((Bits.shrUnsigned key (56 - i * 8)) &&& 255)
     storeU8 (kp + 11) 128
-    storeU8 (kp + 12) 0
-    storeU8 (kp + 13) 0
-    storeU8 (kp + 14) 0
-    storeU8 (kp + 15) 0
-    storeU8 (kp + 16) 0
-    storeU8 (kp + 17) 0
-    storeU8 (kp + 18) 0
+    for i in 12 .. 18 do
+        storeU8 (kp + i) 0
     sqlite3VdbeRecordUnpack 19 kp bt.ProbeLikes
     let resPtr = bt.TmpAddr + BT_RES_OFF
     if sqlite3BtreeIndexMoveto bt.CurLikes bt.ProbeLikes resPtr <> SQLITE_OK then false
@@ -596,6 +628,7 @@ let seekLikesAtLeast (bt: BTreeState) (key: int) : bool =
         else true
 
 let countLikesSingle (bt: BTreeState) (postId: int) : int =
+    ensure fun r -> r >= 0
     if not (seekLikesAtLeast bt postId) then 0
     else
         let amtPtr = bt.TmpAddr + BT_AMT_OFF
@@ -607,49 +640,42 @@ let countLikesSingle (bt: BTreeState) (postId: int) : int =
             if p = 0 || total <= 0 then running <- false
             else
                 let local = loadU32 amtPtr
-                let mutable k = -1
-                if local >= 8 && local >= total then
-                    let w = loadI64 p
-                    if (w &&& 255) = 3 then
-                        let st0 = (Bits.shrUnsigned w 8) &&& 255
-                        if st0 = 3 then
-                            let b0 = (Bits.shrUnsigned w 24) &&& 255
-                            let s0 = if b0 >= 128 then b0 - 256 else b0
-                            k <- (s0 <<< 16) ||| (((Bits.shrUnsigned w 32) &&& 255) <<< 8) ||| ((Bits.shrUnsigned w 40) &&& 255)
-                        elif st0 = 2 then
-                            let b0 = (Bits.shrUnsigned w 24) &&& 255
-                            let s0 = if b0 >= 128 then b0 - 256 else b0
-                            k <- (s0 <<< 8) ||| ((Bits.shrUnsigned w 32) &&& 255)
-                        elif st0 = 1 then
-                            let b0 = (Bits.shrUnsigned w 24) &&& 255
-                            k <- if b0 >= 128 then b0 - 256 else b0
-                        elif st0 = 4 then
-                            let b0 = (Bits.shrUnsigned w 24) &&& 255
-                            let s0 = if b0 >= 128 then b0 - 256 else b0
-                            k <- (s0 <<< 24) ||| (((Bits.shrUnsigned w 32) &&& 255) <<< 16) ||| (((Bits.shrUnsigned w 40) &&& 255) <<< 8) ||| ((Bits.shrUnsigned w 48) &&& 255)
-                        else
-                            k <- decodeIndexCol0Int bt p local
-                    else
-                        k <- decodeIndexCol0Int bt p local
-                else
-                    k <- decodeIndexCol0Int bt p local
+                let k =
+                    if local >= 8 && local >= total then
+                        let w = loadI64 p
+                        if (w &&& 255) = 3 then
+                            let st0 = (Bits.shrUnsigned w 8) &&& 255
+                            if st0 = 3 then
+                                let b0 = (Bits.shrUnsigned w 24) &&& 255
+                                let s0 = if b0 >= 128 then b0 - 256 else b0
+                                (s0 <<< 16) ||| (((Bits.shrUnsigned w 32) &&& 255) <<< 8) ||| ((Bits.shrUnsigned w 40) &&& 255)
+                            elif st0 = 2 then
+                                let b0 = (Bits.shrUnsigned w 24) &&& 255
+                                let s0 = if b0 >= 128 then b0 - 256 else b0
+                                (s0 <<< 8) ||| ((Bits.shrUnsigned w 32) &&& 255)
+                            elif st0 = 1 then
+                                let b0 = (Bits.shrUnsigned w 24) &&& 255
+                                if b0 >= 128 then b0 - 256 else b0
+                            elif st0 = 4 then
+                                let b0 = (Bits.shrUnsigned w 24) &&& 255
+                                let s0 = if b0 >= 128 then b0 - 256 else b0
+                                (s0 <<< 24) ||| (((Bits.shrUnsigned w 32) &&& 255) <<< 16) ||| (((Bits.shrUnsigned w 40) &&& 255) <<< 8) ||| ((Bits.shrUnsigned w 48) &&& 255)
+                            else decodeIndexCol0Int bt p local
+                        else decodeIndexCol0Int bt p local
+                    else decodeLikesKeyFast bt p total local
                 if k = postId then
                     cnt <- cnt + 1
                     if sqlite3BtreeNext bt.CurLikes 0 <> SQLITE_OK then
                         running <- false
                 else
                     running <- false
-        cnt
+        if cnt >= 0 then cnt else 0
 
 let countLikesContiguousRange (bt: BTreeState) (lo: int) (hi: int) (n: int) (feedLikes: int array) : unit =
     let lim = if n < feedLikes.Length then n else feedLikes.Length
     if lim > 0 then
-        let mutable i = 0
-        while i < lim do
-            invariant (0 <= i && i <= lim)
-            decreases (lim - i)
+        for i in 0 .. lim - 1 do
             feedLikes.[i] <- 0
-            i <- i + 1
         if seekLikesAtLeast bt lo then
             let amtPtr = bt.TmpAddr + BT_AMT_OFF
             let mutable running = true
@@ -659,32 +685,29 @@ let countLikesContiguousRange (bt: BTreeState) (lo: int) (hi: int) (n: int) (fee
                 if p = 0 || total <= 0 then running <- false
                 else
                     let local = loadU32 amtPtr
-                    let mutable pid = -1
-                    if local >= 8 && local >= total then
-                        let w = loadI64 p
-                        if (w &&& 255) = 3 then
-                            let st0 = (Bits.shrUnsigned w 8) &&& 255
-                            if st0 = 3 then
-                                let b0 = (Bits.shrUnsigned w 24) &&& 255
-                                let s0 = if b0 >= 128 then b0 - 256 else b0
-                                pid <- (s0 <<< 16) ||| (((Bits.shrUnsigned w 32) &&& 255) <<< 8) ||| ((Bits.shrUnsigned w 40) &&& 255)
-                            elif st0 = 2 then
-                                let b0 = (Bits.shrUnsigned w 24) &&& 255
-                                let s0 = if b0 >= 128 then b0 - 256 else b0
-                                pid <- (s0 <<< 8) ||| ((Bits.shrUnsigned w 32) &&& 255)
-                            elif st0 = 1 then
-                                let b0 = (Bits.shrUnsigned w 24) &&& 255
-                                pid <- if b0 >= 128 then b0 - 256 else b0
-                            elif st0 = 4 then
-                                let b0 = (Bits.shrUnsigned w 24) &&& 255
-                                let s0 = if b0 >= 128 then b0 - 256 else b0
-                                pid <- (s0 <<< 24) ||| (((Bits.shrUnsigned w 32) &&& 255) <<< 16) ||| (((Bits.shrUnsigned w 40) &&& 255) <<< 8) ||| ((Bits.shrUnsigned w 48) &&& 255)
-                            else
-                                pid <- decodeIndexCol0Int bt p local
-                        else
-                            pid <- decodeIndexCol0Int bt p local
-                    else
-                        pid <- decodeIndexCol0Int bt p local
+                    let pid =
+                        if local >= 8 && local >= total then
+                            let w = loadI64 p
+                            if (w &&& 255) = 3 then
+                                let st0 = (Bits.shrUnsigned w 8) &&& 255
+                                if st0 = 3 then
+                                    let b0 = (Bits.shrUnsigned w 24) &&& 255
+                                    let s0 = if b0 >= 128 then b0 - 256 else b0
+                                    (s0 <<< 16) ||| (((Bits.shrUnsigned w 32) &&& 255) <<< 8) ||| ((Bits.shrUnsigned w 40) &&& 255)
+                                elif st0 = 2 then
+                                    let b0 = (Bits.shrUnsigned w 24) &&& 255
+                                    let s0 = if b0 >= 128 then b0 - 256 else b0
+                                    (s0 <<< 8) ||| ((Bits.shrUnsigned w 32) &&& 255)
+                                elif st0 = 1 then
+                                    let b0 = (Bits.shrUnsigned w 24) &&& 255
+                                    if b0 >= 128 then b0 - 256 else b0
+                                elif st0 = 4 then
+                                    let b0 = (Bits.shrUnsigned w 24) &&& 255
+                                    let s0 = if b0 >= 128 then b0 - 256 else b0
+                                    (s0 <<< 24) ||| (((Bits.shrUnsigned w 32) &&& 255) <<< 16) ||| (((Bits.shrUnsigned w 40) &&& 255) <<< 8) ||| ((Bits.shrUnsigned w 48) &&& 255)
+                                else decodeIndexCol0Int bt p local
+                            else decodeIndexCol0Int bt p local
+                        else decodeLikesKeyFast bt p total local
                     if pid < lo || pid > hi then
                         running <- false
                     else
@@ -694,7 +717,7 @@ let countLikesContiguousRange (bt: BTreeState) (lo: int) (hi: int) (n: int) (fee
                         if sqlite3BtreeNext bt.CurLikes 0 <> SQLITE_OK then
                             running <- false
 
-// ---- Direct B-tree -> TX buffer JSON streaming ----
+// ---- Direct B-tree -> TX buffer JSON streaming (clean copyLit, zero decimal ASCII soup!) ----
 
 let streamPinnedPostRow (bt: BTreeState) (postId: int) (likes: int) (prefixPtr: int) (prefixLen: int)
                         (tx: int array) (txBase: int) (cap: int) (pos: int) (lits: JsonLiterals) : int =
@@ -732,80 +755,73 @@ let streamPinnedPostRow (bt: BTreeState) (postId: int) (likes: int) (prefixPtr: 
                 let authorPtr = bt.Dec.AuthorPtr
                 let authorLen = bt.Dec.AuthorLen
                 let lim = if cap < tx.Length then cap else tx.Length
-                if pos < 0 || pos + prefixLen + 112 + bodyLen + createdLen + authorLen > lim then -1
+                if pos < 0 || pos + prefixLen + createdLen + bodyLen + authorLen + 96 > lim then -1
                 else
-                    // Inline short JSON keys directly into Clef octet `tx` (zero memcpy@PLT calls for 6..16B keys!)
+                    // Zero-call inline writes for fixed JSON keys (avoids 100+ memcpy@PLT calls per /feed at --lto-O0)
                     if prefixLen = 6 then
-                        // {"id":
-                        tx.[pos] <- 123; tx.[pos + 1] <- 34; tx.[pos + 2] <- 105; tx.[pos + 3] <- 100; tx.[pos + 4] <- 34; tx.[pos + 5] <- 58
+                        tx.[pos] <- int '{'; tx.[pos + 1] <- int '"'; tx.[pos + 2] <- int 'i'; tx.[pos + 3] <- int 'd'; tx.[pos + 4] <- int '"'; tx.[pos + 5] <- int ':'
                     elif prefixLen = 7 then
-                        // ,{"id":
-                        tx.[pos] <- 44; tx.[pos + 1] <- 123; tx.[pos + 2] <- 34; tx.[pos + 3] <- 105; tx.[pos + 4] <- 100; tx.[pos + 5] <- 34; tx.[pos + 6] <- 58
+                        tx.[pos] <- int ','; tx.[pos + 1] <- int '{'; tx.[pos + 2] <- int '"'; tx.[pos + 3] <- int 'i'; tx.[pos + 4] <- int 'd'; tx.[pos + 5] <- int '"'; tx.[pos + 6] <- int ':'
                     else
                         memcpyRaw (txBase + pos) prefixPtr prefixLen
                     let p1 = appendInt64 tx lim (pos + prefixLen) postId
-                    if p1 < 0 || p1 + 9 + bodyLen > lim then -1
+                    if p1 < 0 || p1 + 9 > lim then -1
                     else
-                        // ,"body":"
-                        tx.[p1] <- 44; tx.[p1 + 1] <- 34; tx.[p1 + 2] <- 98; tx.[p1 + 3] <- 111; tx.[p1 + 4] <- 100; tx.[p1 + 5] <- 121; tx.[p1 + 6] <- 34; tx.[p1 + 7] <- 58; tx.[p1 + 8] <- 34
-                        let bStart = p1 + 9
-                        let p3 =
-                            if bodyLen = 0 then bStart
-                            else
-                                memcpyRaw (txBase + bStart) bodyPtr bodyLen
-                                let bEnd = bStart + bodyLen
-                                if scanJsonSafe tx bStart bEnd = bEnd then bEnd
-                                else appendEscapedFromPtr tx txBase lim bStart bodyPtr bodyLen
-                        if p3 < 0 || p3 + 28 + createdLen + authorLen > lim then -1
+                        // ,"body":" (9)
+                        tx.[p1] <- int ','; tx.[p1 + 1] <- int '"'; tx.[p1 + 2] <- int 'b'; tx.[p1 + 3] <- int 'o'; tx.[p1 + 4] <- int 'd'; tx.[p1 + 5] <- int 'y'; tx.[p1 + 6] <- int '"'; tx.[p1 + 7] <- int ':'; tx.[p1 + 8] <- int '"'
+                        let p3 = appendEscapedFromPtr tx txBase lim (p1 + 9) bodyPtr bodyLen
+                        if p3 < 0 || p3 + 28 + createdLen > lim then -1
                         else
-                            // ","created_at":"
-                            tx.[p3] <- 34; tx.[p3 + 1] <- 44; tx.[p3 + 2] <- 34; tx.[p3 + 3] <- 99; tx.[p3 + 4] <- 114; tx.[p3 + 5] <- 101; tx.[p3 + 6] <- 97; tx.[p3 + 7] <- 116
-                            tx.[p3 + 8] <- 101; tx.[p3 + 9] <- 100; tx.[p3 + 10] <- 95; tx.[p3 + 11] <- 97; tx.[p3 + 12] <- 116; tx.[p3 + 13] <- 34; tx.[p3 + 14] <- 58; tx.[p3 + 15] <- 34
-                            let p4 = p3 + 16
-                            memcpyRaw (txBase + p4) createdPtr createdLen
-                            let p5 = p4 + createdLen
-                            // ","author":"
-                            tx.[p5] <- 34; tx.[p5 + 1] <- 44; tx.[p5 + 2] <- 34; tx.[p5 + 3] <- 97; tx.[p5 + 4] <- 117; tx.[p5 + 5] <- 116; tx.[p5 + 6] <- 104; tx.[p5 + 7] <- 111
-                            tx.[p5 + 8] <- 114; tx.[p5 + 9] <- 34; tx.[p5 + 10] <- 58; tx.[p5 + 11] <- 34
-                            let aStart = p5 + 12
-                            let p7 =
-                                if authorLen = 0 then aStart
-                                else
-                                    memcpyRaw (txBase + aStart) authorPtr authorLen
-                                    let aEnd = aStart + authorLen
-                                    if scanJsonSafe tx aStart aEnd = aEnd then aEnd
-                                    else appendEscapedFromPtr tx txBase lim aStart authorPtr authorLen
-                            if p7 < 0 || p7 + 40 > lim then -1
+                            // ","created_at":" (16)
+                            tx.[p3] <- int '"'; tx.[p3 + 1] <- int ','; tx.[p3 + 2] <- int '"'; tx.[p3 + 3] <- int 'c'; tx.[p3 + 4] <- int 'r'; tx.[p3 + 5] <- int 'e'; tx.[p3 + 6] <- int 'a'; tx.[p3 + 7] <- int 't'
+                            tx.[p3 + 8] <- int 'e'; tx.[p3 + 9] <- int 'd'; tx.[p3 + 10] <- int '_'; tx.[p3 + 11] <- int 'a'; tx.[p3 + 12] <- int 't'; tx.[p3 + 13] <- int '"'; tx.[p3 + 14] <- int ':'; tx.[p3 + 15] <- int '"'
+                            memcpyRaw (txBase + p3 + 16) createdPtr createdLen
+                            let pA = p3 + 16 + createdLen
+                            // ","author":" (12)
+                            tx.[pA] <- int '"'; tx.[pA + 1] <- int ','; tx.[pA + 2] <- int '"'; tx.[pA + 3] <- int 'a'; tx.[pA + 4] <- int 'u'; tx.[pA + 5] <- int 't'
+                            tx.[pA + 6] <- int 'h'; tx.[pA + 7] <- int 'o'; tx.[pA + 8] <- int 'r'; tx.[pA + 9] <- int '"'; tx.[pA + 10] <- int ':'; tx.[pA + 11] <- int '"'
+                            let p7 = appendEscapedFromPtr tx txBase lim (pA + 12) authorPtr authorLen
+                            if p7 < 0 || p7 + 18 > lim then -1
                             else
-                                // ","like_count":
-                                tx.[p7] <- 34; tx.[p7 + 1] <- 44; tx.[p7 + 2] <- 34; tx.[p7 + 3] <- 108; tx.[p7 + 4] <- 105; tx.[p7 + 5] <- 107; tx.[p7 + 6] <- 101; tx.[p7 + 7] <- 95
-                                tx.[p7 + 8] <- 99; tx.[p7 + 9] <- 111; tx.[p7 + 10] <- 117; tx.[p7 + 11] <- 110; tx.[p7 + 12] <- 116; tx.[p7 + 13] <- 34; tx.[p7 + 14] <- 58
-                                let p9 = appendInt64 tx lim (p7 + 15) likes
-                                if p9 < 0 || p9 >= lim then -1
+                                // ","like_count": (15)
+                                tx.[p7] <- int '"'; tx.[p7 + 1] <- int ','; tx.[p7 + 2] <- int '"'; tx.[p7 + 3] <- int 'l'; tx.[p7 + 4] <- int 'i'; tx.[p7 + 5] <- int 'k'; tx.[p7 + 6] <- int 'e'; tx.[p7 + 7] <- int '_'
+                                tx.[p7 + 8] <- int 'c'; tx.[p7 + 9] <- int 'o'; tx.[p7 + 10] <- int 'u'; tx.[p7 + 11] <- int 'n'; tx.[p7 + 12] <- int 't'; tx.[p7 + 13] <- int '"'; tx.[p7 + 14] <- int ':'
+                                let pL = p7 + 15
+                                if likes >= 0 && likes < 10 then
+                                    tx.[pL] <- (int '0' + likes) &&& 255
+                                    tx.[pL + 1] <- int '}'
+                                    pL + 2
+                                elif likes >= 10 && likes < 100 then
+                                    let hi = (likes * 205) >>> 11
+                                    let lo = likes - hi * 10
+                                    tx.[pL] <- (int '0' + hi) &&& 255
+                                    tx.[pL + 1] <- (int '0' + lo) &&& 255
+                                    tx.[pL + 2] <- int '}'
+                                    pL + 3
                                 else
-                                    tx.[p9] <- 125
-                                    p9 + 1
+                                    let p9 = appendInt64 tx lim pL likes
+                                    if p9 < 0 || p9 >= lim then -1
+                                    else
+                                        tx.[p9] <- int '}'
+                                        p9 + 1
 
-/// Direct B-tree `GET /posts/:id` returning `DbReadStatus` (and setting `bt.LastEndPos`).
+/// Direct B-tree `GET /posts/:id` returning register-packed `BitPacked` `ReadTxResult`.
 let btreeQueryPostIntoTx (bt: BTreeState) (postId: int)
-                         (tx: int array) (txBase: int) (cap: int) (startPos: int) (lits: JsonLiterals) : DbReadStatus =
-    if not (btreeOpenReadBatch bt) then DbReadStatus.Error
+                         (tx: int array) (txBase: int) (cap: int) (startPos: int) (lits: JsonLiterals) : ReadTxResult =
+    if not (btreeOpenReadBatch bt) then mkReadTxError ()
     else
         let resPtr = bt.TmpAddr + BT_RES_OFF
-        if sqlite3BtreeTableMoveto bt.CurPosts postId 0 resPtr <> SQLITE_OK then DbReadStatus.Error
-        elif loadI32 resPtr <> 0 then DbReadStatus.NotFound
+        if sqlite3BtreeTableMoveto bt.CurPosts postId 0 resPtr <> SQLITE_OK then mkReadTxError ()
+        elif loadI32 resPtr <> 0 then mkReadTxNotFound ()
         else
             let likes = countLikesSingle bt postId
             let pEnd = streamPinnedPostRow bt postId likes lits.PostOpen 14 tx txBase cap startPos lits
-            if pEnd < 0 then DbReadStatus.Error
+            if pEnd < 0 then mkReadTxError ()
             else
-                let finalPos = appendByte tx cap pEnd 125
-                if finalPos < startPos then DbReadStatus.Error
-                else
-                    bt.LastEndPos <- finalPos
-                    DbReadStatus.Found
+                let finalPos = appendByte tx cap pEnd (int '}')
+                if finalPos < startPos then mkReadTxError ()
+                else mkReadTxFound finalPos
 
-/// Direct B-tree existence probe for `POST /posts/:id/like` duplicate/404 disambiguation (zero VDBE!).
 let btreePostExists (bt: BTreeState) (postId: int) : DbReadStatus =
     if not (btreeOpenReadBatch bt) then DbReadStatus.Error
     else
@@ -814,24 +830,19 @@ let btreePostExists (bt: BTreeState) (postId: int) : DbReadStatus =
         elif loadI32 resPtr = 0 then DbReadStatus.Found
         else DbReadStatus.NotFound
 
-/// Single-pass direct B-tree `GET /feed` returning `DbReadStatus` (and setting `bt.LastEndPos`).
-/// When `bt.TailOk`: reads `hi` on `sqlite3BtreeLast`, sweeps `likes_post_id_idx` once over `[hi-19..hi]`,
-/// then walks `posts` table B-tree backwards ONCE streaming straight into `tx`!
+/// Single-pass direct B-tree `GET /feed` returning register-packed `BitPacked` `ReadTxResult`.
 let btreeQueryFeedIntoTx (bt: BTreeState) (feedIds: int array) (feedLikes: int array)
-                         (tx: int array) (txBase: int) (cap: int) (startPos: int) (lits: JsonLiterals) : DbReadStatus =
-    if not (btreeOpenReadBatch bt) then DbReadStatus.Error
+                         (tx: int array) (txBase: int) (cap: int) (startPos: int) (lits: JsonLiterals) : ReadTxResult =
+    if not (btreeOpenReadBatch bt) then mkReadTxError ()
     else
         let resPtr = bt.TmpAddr + BT_RES_OFF
         if bt.TailOk then
-            if sqlite3BtreeLast bt.CurPosts resPtr <> SQLITE_OK then DbReadStatus.Error
+            if sqlite3BtreeLast bt.CurPosts resPtr <> SQLITE_OK then mkReadTxError ()
             elif loadI32 resPtr <> 0 then
                 let p0 = copyLit txBase cap startPos lits.FeedOpen 10
-                let p1 = appendByte tx cap p0 93
-                let p2 = appendByte tx cap p1 125
-                if p2 < startPos then DbReadStatus.Error
-                else
-                    bt.LastEndPos <- p2
-                    DbReadStatus.Found
+                let p1 = appendByte tx cap p0 (int ']')
+                let p2 = appendByte tx cap p1 (int '}')
+                if p2 < startPos then mkReadTxError () else mkReadTxFound p2
             else
                 let hi = sqlite3BtreeIntegerKey bt.CurPosts
                 let lo = if hi > 19 then hi - 19 else 1
@@ -852,16 +863,13 @@ let btreeQueryFeedIntoTx (bt: BTreeState) (feedIds: int array) (feedLikes: int a
                     if k < 20 && cur >= 0 then
                         if sqlite3BtreePrevious bt.CurPosts 0 <> SQLITE_OK then
                             walking <- false
-                if cur < 0 then DbReadStatus.Error
+                if cur < 0 then mkReadTxError ()
                 else
-                    let p1 = appendByte tx cap cur 93
-                    let p2 = appendByte tx cap p1 125
-                    if p2 < startPos then DbReadStatus.Error
-                    else
-                        bt.LastEndPos <- p2
-                        DbReadStatus.Found
+                    let p1 = appendByte tx cap cur (int ']')
+                    let p2 = appendByte tx cap p1 (int '}')
+                    if p2 < startPos then mkReadTxError () else mkReadTxFound p2
         else
-            if not (btreeEnsureFeedCursor bt) then DbReadStatus.Error
+            if not (btreeEnsureFeedCursor bt) then mkReadTxError ()
             else
                 let mutable n = 0
                 let mutable contiguous = true
@@ -883,20 +891,15 @@ let btreeQueryFeedIntoTx (bt: BTreeState) (feedIds: int array) (feedLikes: int a
                                         walking <- false
                 if n = 0 then
                     let p0 = copyLit txBase cap startPos lits.FeedOpen 10
-                    let p1 = appendByte tx cap p0 93
-                    let p2 = appendByte tx cap p1 125
-                    if p2 < startPos then DbReadStatus.Error
-                    else
-                        bt.LastEndPos <- p2
-                        DbReadStatus.Found
+                    let p1 = appendByte tx cap p0 (int ']')
+                    let p2 = appendByte tx cap p1 (int '}')
+                    if p2 < startPos then mkReadTxError () else mkReadTxFound p2
                 else
                     if contiguous then
                         countLikesContiguousRange bt feedIds.[n - 1] feedIds.[0] n feedLikes
                     else
-                        let mutable j = 0
-                        while j < n do
+                        for j in 0 .. n - 1 do
                             feedLikes.[j] <- countLikesSingle bt feedIds.[j]
-                            j <- j + 1
                     let mutable cur = copyLit txBase cap startPos lits.FeedOpen 10
                     let mutable k = 0
                     while k < n && cur >= 0 do
@@ -907,11 +910,8 @@ let btreeQueryFeedIntoTx (bt: BTreeState) (feedIds: int array) (feedLikes: int a
                             let prefLen = if k = 0 then 6 else 7
                             cur <- streamPinnedPostRow bt feedIds.[k] feedLikes.[k] prefPtr prefLen tx txBase cap cur lits
                             k <- k + 1
-                    if cur < 0 then DbReadStatus.Error
+                    if cur < 0 then mkReadTxError ()
                     else
-                        let p1 = appendByte tx cap cur 93
-                        let p2 = appendByte tx cap p1 125
-                        if p2 < startPos then DbReadStatus.Error
-                        else
-                            bt.LastEndPos <- p2
-                            DbReadStatus.Found
+                        let p1 = appendByte tx cap cur (int ']')
+                        let p2 = appendByte tx cap p1 (int '}')
+                        if p2 < startPos then mkReadTxError () else mkReadTxFound p2

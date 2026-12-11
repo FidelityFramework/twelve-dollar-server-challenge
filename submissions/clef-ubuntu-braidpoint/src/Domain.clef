@@ -1,7 +1,44 @@
-// Zone A (Pure Clef): Canonical domain enums, register-packed BitPacked return structs,
-// and startup-allocated typed scratch records.
+// Zone A (Pure Clef): Canonical domain enums, register-packed BitPacked value structs with
+// verified invariants, and Arena-backed CacheLine-aligned StructOfArrays tables (matching Fidelity.Data).
 // Zero PosixHost imports, zero SQLite imports, zero hot-path allocations.
 module ChallengeServer.Domain
+
+open Fidelity.Data.Json
+
+// ---- Unified workPool byte-slab layout (keeps 100% memref<?xi8> promotion with minimal call arity) ----
+//   [0 .. 16383]          : 16 KiB JSON input staging buffer (index 0 for Fidelity.Data.Json.jsonParseBytes)
+//   [16384 .. 32767]      : 16 KiB Fidelity.Data.Json decoded textPool (separate buffer passed as jsonText)
+//   In workPool:
+//     [0 .. 16383]        : 16 KiB jsonIn / JWT decode buffer (starts at 0!)
+//     [16384 .. 16511]    : 128 B SHA-256 tail padding work block
+//     [16512 .. 16543]    : 32 B HMAC digest
+//     [16544 .. 16607]    : 64 B decoded JWT signature
+//     [16608 .. 16631]    : 24 B UTC ISO-8601 timestamp
+//     [16640 .. 540927]   : 512 KiB transient Phase-2 write payload slab (O(1) reset per pass)
+//     [540928 .. 2638079] : 2 MiB reassembly pool (64 x 32 KiB zero-malloc slots)
+
+let literal SCR_JSON_IN_OFF = 0
+let literal SCR_JSON_IN_CAP = 16384
+let literal SCR_WORK_OFF = 16384
+let literal SCR_WORK_LEN = 128
+let literal SCR_MAC_OFF = 16512
+let literal SCR_MAC_LEN = 32
+let literal SCR_SIG_OFF = 16544
+let literal SCR_SIG_LEN = 64
+let literal SCR_ISO_OFF = 16608
+let literal SCR_ISO_LEN = 24
+let literal SCR_TOTAL = 16640
+
+let literal JSON_TEXT_POOL_CAP = 16384
+let literal JSON_NODE_CAP = 256
+
+let literal WRITE_BODY_SLAB_OFF = 16640
+let literal WRITE_BODY_SLAB_CAP = 524288     // 512 KiB
+let literal REASM_SLOT_COUNT = 64
+let literal REASM_SLOT_SIZE = 32768
+let literal REASM_POOL_OFF = 540928          // 16640 + 524288
+let literal REASM_POOL_CAP = 2097152         // 64 * 32 KiB = 2 MiB
+let literal WORK_POOL_CAP = 2638080          // ~2.52 MiB
 
 // ---- Nominal enums (bare scalar i64 registers, O(1) switch/bitmask/lut dispatch) ----
 
@@ -57,17 +94,13 @@ type LikeOutcome =
     | PostNotFound = 2
     | Error = 3
 
-type JsonParseState =
-    | ExpectValue = 0
-    | AfterValue = 1
-    | AfterObjOpen = 2
-    | ExpectKey = 3
-    | AfterArrOpen = 4
-
-type DispatchResult =
-    | SentImmediate = 0
-    | QueuedWrite = 1
-    | Fatal = 2
+type UringOpKind =
+    | Ignore = 0
+    | Accept = 1
+    | RecvMulti = 2
+    | RecvOnce = 3
+    | Send = 4
+    | Close = 5
 
 type ConnFlags : flags =
     | None = 0
@@ -78,7 +111,7 @@ type ConnFlags : flags =
     | Dead = 16
     | WritePending = 32
 
-// ---- Register-packed value structs (<= 64 bits total, single i64 register return, zero alloc!) ----
+// ---- Register-packed BitPacked value structs (<= 64 bits, single i64 register, verified invariants!) ----
 
 /// Wire-ready response span inside a TX buffer/arena (42 bits packed into 1 i64 register).
 type RespSpan : struct(layout = BitPacked) = {
@@ -88,28 +121,135 @@ type RespSpan : struct(layout = BitPacked) = {
 }
     invariant (0 <= Off && Off <= 16777215 && 0 <= Len && Len <= 131071)
 
-/// Zero-copy or decoded trimmed UTF-8 string slice descriptor (57 bits packed into 1 i64 register).
-/// Off covers full 16 MiB rxPool (0..16777215).
+/// Verified trimmed UTF-8 string slice inside `jsonText` (51 bits packed into 1 i64 register).
 type TrimmedSlice : struct(layout = BitPacked) = {
     Off: int
     Len: int
     Cps: int
-    ZeroCopy: bool
+    Err: int
 }
-    invariant (0 <= Off && Off <= 16777215 && 0 <= Len && Len <= 65535 && 0 <= Cps && Cps <= 65535)
+    invariant (0 <= Off && Off <= 65535 && 0 <= Len && Len <= 65535 && 0 <= Cps && Cps <= 65535 && 0 <= Err && Err <= 3)
 
-/// Single-pass JWT payload field index bundle (40 bits packed into 1 i64 register; 0 = absent, idx+1 = present).
-type JwtFieldIdx : struct(layout = BitPacked) = {
-    ExpPlus1: int
-    SubPlus1: int
-    NamePlus1: int
-    Ok: bool
+/// Direct B-tree read result carrying status + written end offset (26 bits in 1 i64 register; zero side-channel mutation!).
+type ReadTxResult : struct(layout = BitPacked) = {
+    Status: int
+    EndPos: int
 }
-    invariant (0 <= ExpPlus1 && ExpPlus1 <= 8191 && 0 <= SubPlus1 && SubPlus1 <= 8191 && 0 <= NamePlus1 && NamePlus1 <= 8191)
+    invariant (0 <= Status && Status <= 3 && 0 <= EndPos && EndPos <= 16777215)
 
-// ---- Startup-allocated typed scratch records (mutable fields, zero hot-path allocation) ----
+/// Verified 48-bit io_uring SQE/CQE user_data descriptor.
+type UringUserData : struct(layout = BitPacked) = {
+    Slot: int
+    Ring: int
+    Op: int
+    Gen: int
+    Slab: int
+}
+    invariant (0 <= Slot && Slot <= 65535 && 0 <= Ring && Ring <= 15 && 0 <= Op && Op <= 15 && 0 <= Gen && Gen <= 65535 && 0 <= Slab && Slab <= 255)
 
-/// Stage 1 output: framed HTTP/1.1 request slice boundaries and route metadata.
+/// Verified 33-bit per-connection metadata word.
+type ConnMetaPacked : struct(layout = BitPacked) = {
+    Gen: int
+    Flags: int
+    Slab: int
+    InFlight: bool
+}
+    invariant (0 <= Gen && Gen <= 65535 && 0 <= Flags && Flags <= 255 && 0 <= Slab && Slab <= 255)
+
+/// Verified 48-bit in-flight send slice descriptor inside txArena.
+type ConnSendPacked : struct(layout = BitPacked) = {
+    Off: int
+    Rem: int
+}
+    invariant (0 <= Off && Off <= 16777215 && 0 <= Rem && Rem <= 16777215)
+
+/// Verified 32-bit connection reassembly descriptor.
+type ConnPendPacked : struct(layout = BitPacked) = {
+    Slot: int
+    Len: int
+}
+    invariant (0 <= Slot && Slot <= 255 && 0 <= Len && Len <= 65535)
+
+/// Verified 32-bit pipelined-send queue head/tail indices.
+type ConnPipePacked : struct(layout = BitPacked) = {
+    Head: int
+    Tail: int
+}
+    invariant (0 <= Head && Head <= 65535 && 0 <= Tail && Tail <= 65535)
+
+/// Verified 36-bit generation-tagged ENOBUFS queue entry.
+type EnobufsEntry : struct(layout = BitPacked) = {
+    ConnIdx: int
+    Gen: int
+}
+    invariant (0 <= ConnIdx && ConnIdx <= 1048575 && 0 <= Gen && Gen <= 65535)
+
+// ---- RFC 0007 Arena-backed CacheLine-aligned StructOfArrays tables (matching Fidelity.Data) ----
+
+/// Pipelined send node pool backed by a single Arena with statically verified pairwise View.disjoint invariants.
+type PipePoolSoA : struct(alignment = CacheLine) = {
+    Next: View<int>
+    Off: View<int>
+    Len: View<int>
+    Slab: View<int>
+}
+    invariant (Off.Length = Next.Length && Len.Length = Next.Length && Slab.Length = Next.Length && View.disjoint Next Off && View.disjoint Next Len && View.disjoint Next Slab && View.disjoint Off Len && View.disjoint Off Slab && View.disjoint Len Slab)
+
+let createPipePoolSoA (cap: int) : PipePoolSoA =
+    let n = if cap > 1 then cap else 2
+    let a = Arena.create ((n + 8) * 4 + 16)
+    let c0 : View<int> = Arena.alloc a n
+    let c1 : View<int> = Arena.alloc a n
+    let c2 : View<int> = Arena.alloc a n
+    let c3 : View<int> = Arena.alloc a n
+    { Next = c0; Off = c1; Len = c2; Slab = c3 }
+
+/// Phase-2 group-commit held-send queue backed by a single Arena with verified View.disjoint invariants.
+type HeldSendSoA : struct(alignment = CacheLine) = {
+    Conn: View<int>
+    Gen: View<int>
+    Off: View<int>
+    Len: View<int>
+    Slab: View<int>
+    Close: View<int>
+}
+    invariant (Gen.Length = Conn.Length && Off.Length = Conn.Length && Len.Length = Conn.Length && Slab.Length = Conn.Length && Close.Length = Conn.Length && View.disjoint Conn Gen && View.disjoint Conn Off && View.disjoint Conn Len && View.disjoint Conn Slab && View.disjoint Conn Close && View.disjoint Gen Off && View.disjoint Gen Len && View.disjoint Gen Slab && View.disjoint Gen Close && View.disjoint Off Len && View.disjoint Off Slab && View.disjoint Off Close && View.disjoint Len Slab && View.disjoint Len Close && View.disjoint Slab Close)
+
+let createHeldSendSoA (cap: int) : HeldSendSoA =
+    let n = if cap > 0 then cap else 1
+    let a = Arena.create ((n + 8) * 6 + 16)
+    let c0 : View<int> = Arena.alloc a n
+    let c1 : View<int> = Arena.alloc a n
+    let c2 : View<int> = Arena.alloc a n
+    let c3 : View<int> = Arena.alloc a n
+    let c4 : View<int> = Arena.alloc a n
+    let c5 : View<int> = Arena.alloc a n
+    { Conn = c0; Gen = c1; Off = c2; Len = c3; Slab = c4; Close = c5 }
+
+/// Phase-2 write request metadata backed by a single Arena (packing Kind/Keep and slice bounds).
+type WriteQueueSoA : struct(alignment = CacheLine) = {
+    Conn: View<int>
+    Gen: View<int>
+    KindKeep: View<int>   // [0] Kind (0=Post,1=Like), [1..2] KeepAliveMode
+    UserId: View<int>
+    PostId: View<int>
+    SliceInfo: View<int>  // packed bodyOff/bodyLen or nameOff/nameLen
+}
+    invariant (Gen.Length = Conn.Length && KindKeep.Length = Conn.Length && UserId.Length = Conn.Length && PostId.Length = Conn.Length && SliceInfo.Length = Conn.Length && View.disjoint Conn Gen && View.disjoint Conn KindKeep && View.disjoint Conn UserId && View.disjoint Conn PostId && View.disjoint Conn SliceInfo && View.disjoint Gen KindKeep && View.disjoint Gen UserId && View.disjoint Gen PostId && View.disjoint Gen SliceInfo && View.disjoint KindKeep UserId && View.disjoint KindKeep PostId && View.disjoint KindKeep SliceInfo && View.disjoint UserId PostId && View.disjoint UserId SliceInfo && View.disjoint PostId SliceInfo)
+
+let createWriteQueueSoA (cap: int) : WriteQueueSoA =
+    let n = if cap > 0 then cap else 1
+    let a = Arena.create ((n + 8) * 6 + 16)
+    let c0 : View<int> = Arena.alloc a n
+    let c1 : View<int> = Arena.alloc a n
+    let c2 : View<int> = Arena.alloc a n
+    let c3 : View<int> = Arena.alloc a n
+    let c4 : View<int> = Arena.alloc a n
+    let c5 : View<int> = Arena.alloc a n
+    { Conn = c0; Gen = c1; KindKeep = c2; UserId = c3; PostId = c4; SliceInfo = c5 }
+
+// ---- Startup-allocated typed scratch records ----
+
 type RequestFrame = {
     mutable Method: HttpMethod
     mutable Keep: KeepAliveMode
@@ -124,35 +264,27 @@ type RequestFrame = {
     mutable PostId: int
 }
 
-/// Stage 2 output: verified JWT claims (freshly verified on every authenticated request, Rule 5).
 type AuthClaims = {
     mutable UserId: int
     mutable NameOff: int
     mutable NameLen: int
-    mutable NameZeroCopy: bool
 }
 
-/// JSON string decode output record (startup-allocated, replaces double-overloaded keyMeta arrays).
-type DecodedStrMeta = {
-    mutable NextIdx: int
-    mutable ByteLen: int
-    mutable Codepoints: int
-    mutable ZeroCopy: bool
-    mutable SliceOff: int
-    mutable BodyErr: PostBodyError
+/// Reusable Fidelity.Data.Json parser arena & metadata (allocated once at startup).
+type JsonScratch = {
+    Nodes: JsonNodeSoA
+    Meta: int array
+    ParseVal: int array
 }
 
-/// Separate named tables for SHA-256 / HMAC / base64url (all i64 word arrays, startup-allocated).
-type CryptoTables = {
-    K: int array        // 64 SHA-256 round constants
+/// Active mutable SHA-256 working state & precomputed HMAC midstates (constants live in Flash rodata!).
+type CryptoState = {
     W: int array        // 64 SHA-256 message schedule words
     H: int array        // 8 active SHA-256 state words
     IpadMid: int array  // 8 precomputed HMAC ipad midstate words
     OpadMid: int array  // 8 precomputed HMAC opad midstate words
-    B64Lut: int array   // 256-entry O(1) base64url decode table (-1 invalid, 0..63 value)
 }
 
-/// Monotonic UTC ISO-8601 clock state (startup-allocated, replaces 1-element LastTsMs array).
 type UtcClockState = {
     mutable LastMs: int
 }
@@ -175,30 +307,76 @@ let createAuthClaims () : AuthClaims = {
     UserId = 0
     NameOff = 0
     NameLen = 0
-    NameZeroCopy = false
 }
 
-let createDecodedStrMeta () : DecodedStrMeta = {
-    NextIdx = 0
-    ByteLen = 0
-    Codepoints = 0
-    ZeroCopy = false
-    SliceOff = 0
-    BodyErr = PostBodyError.Valid
+let createJsonScratch () : JsonScratch = {
+    Nodes = jsonNodeSoaCreate JSON_NODE_CAP
+    Meta = Array.zeroCreate 8
+    ParseVal = Array.zeroCreate 1
 }
 
 let createUtcClockState () : UtcClockState = {
     LastMs = 0
 }
 
-let emptyRespSpan () : RespSpan = {
-    Off = 0
-    Len = 0
-    Ok = false
-}
+let emptyRespSpan () : RespSpan =
+    { Off = 0; Len = 0; Ok = false }
 
 let okRespSpan (off: int) (len: int) : RespSpan =
     if off >= 0 && off <= 16777215 && len >= 0 && len <= 131071 then
         { Off = off; Len = len; Ok = true }
     else
         { Off = 0; Len = 0; Ok = false }
+
+let mkTrimmedErr (err: PostBodyError) : TrimmedSlice =
+    let e = int err
+    if e >= 0 && e <= 3 then { Off = 0; Len = 0; Cps = 0; Err = e }
+    else { Off = 0; Len = 0; Cps = 0; Err = int PostBodyError.MalformedJson }
+
+let mkTrimmedOk (off: int) (len: int) (cps: int) : TrimmedSlice =
+    if off >= 0 && off <= 65535 && len >= 0 && len <= 65535 && cps >= 0 && cps <= 65535 then
+        { Off = off; Len = len; Cps = cps; Err = int PostBodyError.Valid }
+    else
+        { Off = 0; Len = 0; Cps = 0; Err = int PostBodyError.BodyTooLong }
+
+let toPostBodyError (e: int) : PostBodyError =
+    match e with
+    | 0 -> PostBodyError.Valid
+    | 1 -> PostBodyError.MalformedJson
+    | 2 -> PostBodyError.BodyRequired
+    | _ -> PostBodyError.BodyTooLong
+
+let mkReadTxFound (endPos: int) : ReadTxResult =
+    if endPos >= 0 && endPos <= 16777215 then
+        { Status = int DbReadStatus.Found; EndPos = endPos }
+    else
+        { Status = int DbReadStatus.Error; EndPos = 0 }
+
+let mkReadTxNotFound () : ReadTxResult =
+    ensure fun r -> r.Status = int DbReadStatus.NotFound
+    { Status = int DbReadStatus.NotFound; EndPos = 0 }
+
+let mkReadTxError () : ReadTxResult =
+    ensure fun r -> r.Status = int DbReadStatus.Error
+    { Status = int DbReadStatus.Error; EndPos = 0 }
+
+let toDbReadStatus (s: int) : DbReadStatus =
+    match s with
+    | 0 -> DbReadStatus.Found
+    | 1 -> DbReadStatus.NotFound
+    | _ -> DbReadStatus.Error
+
+let toUringOpKind (v: int) : UringOpKind =
+    match v with
+    | 1 -> UringOpKind.Accept
+    | 2 -> UringOpKind.RecvMulti
+    | 3 -> UringOpKind.RecvOnce
+    | 4 -> UringOpKind.Send
+    | 5 -> UringOpKind.Close
+    | _ -> UringOpKind.Ignore
+
+let toKeepMode (v: int) : KeepAliveMode =
+    match v with
+    | 1 -> KeepAliveMode.Http11Implicit
+    | 2 -> KeepAliveMode.Http10Explicit
+    | _ -> KeepAliveMode.Close

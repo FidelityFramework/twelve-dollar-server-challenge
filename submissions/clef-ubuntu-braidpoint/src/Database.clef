@@ -6,8 +6,8 @@ open Fidelity.SQLite.Types
 open Fidelity.SQLite.Connection
 open Fidelity.SQLite.Statement
 open ChallengeServer.Domain
+open ChallengeServer.Http
 open ChallengeServer.PosixHost
-open ChallengeServer.Json
 open ChallengeServer.BTree
 
 type PreparedStmts = {
@@ -80,7 +80,7 @@ let openDatabase (stmts: PreparedStmts) : int =
             else
                 stmts.Health <- prepareOne db "SELECT 1"
                 stmts.InsertPost <- prepareOne db "INSERT INTO posts (user_id, body, created_at) VALUES (?1, ?2, ?3)"
-                stmts.InsertLike <- prepareOne db "INSERT INTO likes (user_id, post_id) SELECT ?1, id FROM posts WHERE id = ?2 ON CONFLICT (user_id, post_id) DO NOTHING"
+                stmts.InsertLike <- prepareOne db "INSERT INTO likes (user_id, post_id) VALUES (?1, ?2) ON CONFLICT (user_id, post_id) DO NOTHING"
                 stmts.BeginTx <- prepareOne db "BEGIN"
                 stmts.CommitTx <- prepareOne db "COMMIT"
                 stmts.RollbackTx <- prepareOne db "ROLLBACK"
@@ -122,15 +122,15 @@ let checkHealth (stmts: PreparedStmts) : DbHealthStatus =
 /// Fast 1-step durable `POST /posts` (no RETURNING ephemeral table, zero-copy SQLITE_STATIC slice bind).
 /// Writes 201 JSON straight into `tx[startPos..]`. Returns `endPos` or -1 on error.
 let createPostDirectSlice (db: int) (stmts: PreparedStmts) (userId: int)
-                          (body: int array) (bodyOff: int) (bodyLen: int)
-                          (name: int array) (nameOff: int) (nameLen: int)
-                          (isoBuf: int array)
+                          (workPool: int array) (bodyOff: int) (bodyLen: int)
+                          (nameOff: int) (nameLen: int) (isoOff: int)
                           (tx: int array) (txBase: int) (cap: int) (startPos: int) (lits: JsonLiterals) : int =
     let stmt = stmts.InsertPost
     if stmt = 0 then -1
     else
-        let bodyPtr = (bufAddr body) + bodyOff
-        let isoPtr = bufAddr isoBuf
+        let wpBase = bufAddr workPool
+        let bodyPtr = wpBase + bodyOff
+        let isoPtr = wpBase + isoOff
         let b1 = sqlite3_bind_int64 stmt 1 userId
         let b2 = if b1 = SQLITE_OK then sqlite3_bind_text_ptr stmt 2 bodyPtr bodyLen SQLITE_STATIC else SQLITE_ERROR
         let b3 = if b2 = SQLITE_OK then sqlite3_bind_text_ptr stmt 3 isoPtr 24 SQLITE_STATIC else SQLITE_ERROR
@@ -141,7 +141,7 @@ let createPostDirectSlice (db: int) (stmts: PreparedStmts) (userId: int)
             let p0 = copyLit txBase cap startPos lits.PostOpen 14
             let p1 = appendInt64 tx cap p0 id
             let p2 = copyLit txBase cap p1 lits.BodyKey 9
-            let p3 = appendEscapedBytesInner tx cap p2 body bodyOff bodyLen
+            let p3 = appendEscapedBytesInner tx cap p2 workPool bodyOff bodyLen
             let p4 = copyLit txBase cap p3 lits.CreatedKey 16
             let p5 =
                 if p4 < 0 || p4 + 24 > cap then -1
@@ -149,26 +149,27 @@ let createPostDirectSlice (db: int) (stmts: PreparedStmts) (userId: int)
                     memcpyRaw (txBase + p4) isoPtr 24
                     p4 + 24
             let p6 = copyLit txBase cap p5 lits.AuthorKey 12
-            let p7 = appendEscapedBytesInner tx cap p6 name nameOff nameLen
+            let p7 = appendEscapedBytesInner tx cap p6 workPool nameOff nameLen
             copyLit txBase cap p7 lits.LikesZero 18
         else -1
 
-/// Durable `POST /posts/:id/like` returning domain `LikeOutcome`; uses direct B-tree existence probe on 0-row change.
+/// Durable `POST /posts/:id/like` returning domain `LikeOutcome`; checks post existence via direct B-tree seek first (zero VDBE subquery).
 let likePost (db: int) (stmts: PreparedStmts) (bt: BTreeState) (userId: int) (postId: int) : LikeOutcome =
     let stmt = stmts.InsertLike
     if stmt = 0 then LikeOutcome.Error
     else
-        let b1 = sqlite3_bind_int64 stmt 1 userId
-        let b2 = if b1 = SQLITE_OK then sqlite3_bind_int64 stmt 2 postId else SQLITE_ERROR
-        let rc = if b1 = SQLITE_OK && b2 = SQLITE_OK then sqlite3_step stmt else SQLITE_ERROR
-        let changed = if rc = SQLITE_DONE then sqlite3_changes64 db else 0
-        let rrc = sqlite3_reset stmt
-        if b1 <> SQLITE_OK || b2 <> SQLITE_OK || rc <> SQLITE_DONE || rrc <> SQLITE_OK then
-            LikeOutcome.Error
-        elif changed > 0 then
-            LikeOutcome.Created
-        else
-            match btreePostExists bt postId with
-            | DbReadStatus.Found -> LikeOutcome.AlreadyLiked
-            | DbReadStatus.NotFound -> LikeOutcome.PostNotFound
-            | _ -> LikeOutcome.Error
+        match btreePostExists bt postId with
+        | DbReadStatus.NotFound -> LikeOutcome.PostNotFound
+        | DbReadStatus.Found ->
+            let b1 = sqlite3_bind_int64 stmt 1 userId
+            let b2 = if b1 = SQLITE_OK then sqlite3_bind_int64 stmt 2 postId else SQLITE_ERROR
+            let rc = if b1 = SQLITE_OK && b2 = SQLITE_OK then sqlite3_step stmt else SQLITE_ERROR
+            let changed = if rc = SQLITE_DONE then sqlite3_changes64 db else 0
+            let rrc = sqlite3_reset stmt
+            if b1 <> SQLITE_OK || b2 <> SQLITE_OK || rc <> SQLITE_DONE || rrc <> SQLITE_OK then
+                LikeOutcome.Error
+            elif changed > 0 then
+                LikeOutcome.Created
+            else
+                LikeOutcome.AlreadyLiked
+        | _ -> LikeOutcome.Error

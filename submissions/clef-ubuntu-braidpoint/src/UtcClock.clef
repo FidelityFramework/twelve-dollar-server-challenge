@@ -1,5 +1,5 @@
 // Zone A (Pure Clef): Howard-Hinnant UTC ISO-8601 millisecond timestamp formatter & parser.
-// Zero host imports, zero allocations, verified bounds contracts.
+// Zero host imports, zero allocations, verified bounds & postcondition contracts.
 module ChallengeServer.UtcClock
 
 open ChallengeServer.Domain
@@ -9,16 +9,18 @@ let write2Digits (dst: int array) (off: int) (v: int) : unit =
     let clamped = if v < 0 then 0 elif v > 99 then 99 else v
     let hi = (clamped * 205) >>> 11
     let lo = clamped - hi * 10
-    dst.[off] <- (48 + hi) &&& 255
-    dst.[off + 1] <- (48 + lo) &&& 255
+    dst.[off] <- (int '0' + hi) &&& 255
+    dst.[off + 1] <- (int '0' + lo) &&& 255
 
-/// Formats Unix epoch `(tsSec, tsNsec)` as exact 24-byte UTC `YYYY-MM-DDTHH:MM:SS.mmmZ` into `outBuf[0..23]`.
+/// Formats Unix epoch `(tsSec, tsNsec)` as exact 24-byte UTC `YYYY-MM-DDTHH:MM:SS.mmmZ`
+/// into `outBuf[outOff .. outOff + 23]`.
 /// Monotonically clamped via `clock.LastMs` so timestamps never move backwards and `tail_ok` stays true.
-let formatUtcIsoMs (tsSec: int) (tsNsec: int) (clock: UtcClockState) (outBuf: int array) : unit =
-    if outBuf.Length >= 24 && tsSec >= 0 && tsNsec >= 0 then
+let formatUtcIsoMsAt (tsSec: int) (tsNsec: int) (clock: UtcClockState) (outBuf: int array) (outOff: int) : unit =
+    require (outOff >= 0 && outOff + 24 <= outBuf.Length)
+    if tsSec >= 0 && tsNsec >= 0 then
         let rawMs = tsSec * 1000 + (tsNsec / 1000000)
         let curMs = if rawMs < clock.LastMs then clock.LastMs else rawMs
-        if curMs <> clock.LastMs || outBuf.[23] <> 90 then
+        if curMs <> clock.LastMs || outBuf.[outOff + 23] <> int 'Z' then
             clock.LastMs <- curMs
             let secTotal = curMs / 1000
             let ms = curMs - secTotal * 1000
@@ -40,36 +42,37 @@ let formatUtcIsoMs (tsSec: int) (tsNsec: int) (clock: UtcClockState) (outBuf: in
             let year = if month <= 2 then y + 1 else y
             let yHi = year / 100
             let yLo = year - yHi * 100
-            write2Digits outBuf 0 yHi
-            write2Digits outBuf 2 yLo
-            outBuf.[4] <- 45
-            write2Digits outBuf 5 month
-            outBuf.[7] <- 45
-            write2Digits outBuf 8 day
-            outBuf.[10] <- 84
-            write2Digits outBuf 11 hour
-            outBuf.[13] <- 58
-            write2Digits outBuf 14 min
-            outBuf.[16] <- 58
-            write2Digits outBuf 17 sec
-            outBuf.[19] <- 46
+            write2Digits outBuf outOff yHi
+            write2Digits outBuf (outOff + 2) yLo
+            outBuf.[outOff + 4] <- int '-'
+            write2Digits outBuf (outOff + 5) month
+            outBuf.[outOff + 7] <- int '-'
+            write2Digits outBuf (outOff + 8) day
+            outBuf.[outOff + 10] <- int 'T'
+            write2Digits outBuf (outOff + 11) hour
+            outBuf.[outOff + 13] <- int ':'
+            write2Digits outBuf (outOff + 14) min
+            outBuf.[outOff + 16] <- int ':'
+            write2Digits outBuf (outOff + 17) sec
+            outBuf.[outOff + 19] <- int '.'
             let msH = ms / 100
             let msRem = ms - msH * 100
-            outBuf.[20] <- (48 + msH) &&& 255
-            write2Digits outBuf 21 msRem
-            outBuf.[23] <- 90
+            outBuf.[outOff + 20] <- (int '0' + msH) &&& 255
+            write2Digits outBuf (outOff + 21) msRem
+            outBuf.[outOff + 23] <- int 'Z'
 
 let parse2Digits (buf: int array) (off: int) : int =
     require (off >= 0 && off + 2 <= buf.Length)
-    let d0 = buf.[off] - 48
-    let d1 = buf.[off + 1] - 48
+    ensure fun r -> r >= -1 && r <= 99
+    let d0 = buf.[off] - int '0'
+    let d1 = buf.[off + 1] - int '0'
     if d0 >= 0 && d0 <= 9 && d1 >= 0 && d1 <= 9 then d0 * 10 + d1 else -1
 
 /// Parses a 24-byte `YYYY-MM-DDTHH:MM:SS.mmmZ` string into Unix epoch milliseconds (or -1 if malformed).
-/// Used at startup to seed `UtcClockState.LastMs` from `max(created_at)` so clock skew can never break `tail_ok`.
 let parseUtcIsoMs (buf: int array) (len: int) : int =
     require (len >= 0 && len <= buf.Length)
-    if len < 24 || buf.[4] <> 45 || buf.[7] <> 45 || buf.[10] <> 84 || buf.[13] <> 58 || buf.[16] <> 58 || buf.[19] <> 46 || buf.[23] <> 90 then
+    if len < 24 || buf.[4] <> int '-' || buf.[7] <> int '-' || buf.[10] <> int 'T'
+       || buf.[13] <> int ':' || buf.[16] <> int ':' || buf.[19] <> int '.' || buf.[23] <> int 'Z' then
         -1
     else
         let yHi = parse2Digits buf 0
@@ -79,7 +82,7 @@ let parseUtcIsoMs (buf: int array) (len: int) : int =
         let hour = parse2Digits buf 11
         let min = parse2Digits buf 14
         let sec = parse2Digits buf 17
-        let ms0 = buf.[20] - 48
+        let ms0 = buf.[20] - int '0'
         let ms12 = parse2Digits buf 21
         if yHi < 0 || yLo < 0 || month < 1 || month > 12 || day < 1 || day > 31
            || hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 59
