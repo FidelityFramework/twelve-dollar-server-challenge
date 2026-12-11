@@ -57,13 +57,13 @@ Measured against fresh copies of `seed/feed.db` (238 MiB, 50k users, 500k posts,
 | Metric (1 pinned core `taskset -c 0`) | `#1` Rust (`rust-iouring-kensac`, `--release`) | `#5` C (`c-iouring-pavlyhalim`, `-O3`) | Pure-Clef (`--lto-O0`, 0 `awk`, 0 `clef_rt`) |
 |---|---:|---:|---:|
 | Binary size | `1.9 MiB` | — | **`1.6 MiB`** |
-| Peak RSS (`VmHWM`) | — | — | **`46.7 MiB`** (`47,832 kB`, flat across >1.5M reqs) |
-| `MIXED` (`c=256`, 8 s, >1.28M reqs) | `159,339 req/s` (`p95=2.19ms`, `p99=2.65ms`) | `159,804 req/s` (`p95=2.62ms`, `p99=3.71ms`) | **`160,631 req/s`** (**`p95=2.15ms`**, **`p99=2.54ms`**, `0.00%` err) |
-| `GET /health` (`ab -k -c 256`) | — | — | **`242,391 req/s`** (`2.70 µs/req`) |
-| `GET /posts/1` (`c=256`, HTTP/1.1) | — | — | **`276,363 req/s`** (`2.00 µs/req`, `0` err) |
-| `GET /feed` (`ab -k -c 256`) | — | — | **`121,449 req/s`** (`7.60 µs/req`) |
-| `POST /posts/1/like` (`c=256`, HTTP/1.1) | — | — | **`114,214 req/s`** (`6.00 µs/req`, `0` err) |
-| `POST /posts` (`c=256`, HTTP/1.1) | — | — | **`112,604 req/s`** (`5.00 µs/req`, `0` err) |
+| Peak RSS (`VmHWM`) | `65.2–70.4 MiB` *(WSL2)* | — | **`46.7 MiB`** (`47,832 kB`, flat across >1.5M reqs) |
+| `MIXED` (`c=256`, 8 s, >1.28M reqs) | `159,339 req/s` (`2.72 µs/req`, `p95=2.19ms`, `p99=2.65ms`) | `159,804 req/s` (`3.04 µs/req`, `p95=2.62ms`, `p99=3.71ms`) | **`160,631 req/s`** (`5.19 µs/req`, **`p95=2.15ms`**, **`p99=2.54ms`**, `0.00%` err) |
+| `GET /health` (`c=256`, HTTP/1.1) | `205,692 req/s` (`1.67 µs/req`) | — | **`170,985–272,020 req/s`** (`1.33–2.33 µs/req`) |
+| `GET /posts/1` (`c=256`, HTTP/1.1) | `277,686 req/s` (`1.00 µs/req`) | — | **`276,363 req/s`** (`2.00 µs/req`, `0` err) |
+| `GET /feed` (`c=256`, HTTP/1.1) | `193,849 req/s` (`4.00 µs/req`) | — | **`91,164–107,400 req/s`** (`8.00–8.67 µs/req`; `121,449 req/s` `ab -k`) |
+| `POST /posts/1/like` (`c=256`, HTTP/1.1) | `182,913 req/s` (`2.00 µs/req`) | — | **`114,214–157,285 req/s`** (`4.50–6.00 µs/req`, `0` err) |
+| `POST /posts` (`c=256`, HTTP/1.1) | `107,251 req/s` (`5.00 µs/req`) | — | **`112,604–120,560 req/s`** (`5.00 µs/req`, `0` err) |
 
 ### Prior WSL2 1-Core Head-to-Head Baseline (`rust-iouring-kensac`, `-O3 native`)
 

@@ -167,9 +167,10 @@ let zeroBytes (b: int array) : unit =
 let initRing (rp: RingPool) (r: int) (rxPool: int array) : bool =
     if r < 0 || r >= MAX_RINGS then false
     else
-        match c_calloc_ring 1 256 with
+        match c_alloc_ring 256 with
         | None -> false
         | Some ring ->
+            let _ = c_memset_ring ring 0 256
             let paramsBuf : int array = Array.zeroCreate 128
             let baseFlags = IORING_SETUP_CQSIZE ||| IORING_SETUP_CLAMP ||| IORING_SETUP_SUBMIT_ALL ||| IORING_SETUP_SINGLE_ISSUER
             writeU32LE paramsBuf 4 CQ_ENTRIES
@@ -180,17 +181,21 @@ let initRing (rp: RingPool) (r: int) (rxPool: int array) : bool =
                 writeU32LE paramsBuf 4 CQ_ENTRIES
                 writeU32LE paramsBuf 8 (baseFlags ||| IORING_SETUP_COOP_TASKRUN)
                 rc <- io_uring_queue_init_params SQ_ENTRIES ring (View.ofArray paramsBuf)
-            if rc < 0 then false
+            if rc < 0 then
+                c_free_ring ring
+                false
             else
                 let rrc = io_uring_register_files_sparse ring rp.FilesPerRing
                 if rrc < 0 then
                     io_uring_queue_exit ring
+                    c_free_ring ring
                     false
                 else
                     let mutable brErr = 0
                     match io_uring_setup_buf_ring ring PBUF_COUNT PBUF_BGID 0 &brErr with
                     | None ->
                         io_uring_queue_exit ring
+                        c_free_ring ring
                         false
                     | Some br ->
                         let rxView = View.ofArray rxPool

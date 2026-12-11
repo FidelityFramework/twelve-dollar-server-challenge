@@ -92,8 +92,14 @@ val c_bind ([<Abi(Sint32)>] fd: int) ([<Abi(Uint8)>] addr: inref<int array>) ([<
 [<FidelityExtern("c", "listen", Ret = Sint32)>]
 val c_listen ([<Abi(Sint32)>] fd: int) ([<Abi(Sint32)>] backlog: int) : int
 
-[<FidelityExtern("c", "calloc")>]
-val c_calloc_ring ([<Abi(Uint64)>] nmemb: int) ([<Abi(Uint64)>] size: int) : Option<CHandle<IoUringHandle>>
+[<FidelityExtern("sqlite3", "sqlite3_malloc64")>]
+val c_alloc_ring ([<Abi(Uint64)>] size: int) : Option<CHandle<IoUringHandle>>
+
+[<FidelityExtern("sqlite3", "sqlite3_free", Ret = Void)>]
+val c_free_ring (ring: CHandle<IoUringHandle>) : unit
+
+[<FidelityExtern("c", "memset")>]
+val c_memset_ring (ring: CHandle<IoUringHandle>) ([<Abi(Sint32)>] c: int) ([<Abi(Uint64)>] n: int) : Option<CHandle<IoUringHandle>>
 
 [<FidelityExtern("c", "memcpy")>]
 val c_copy_cqe ([<Abi(Uint64)>] dst: outref<int array>) (src: CHandle<IoUringCqe>) ([<Abi(Uint64)>] n: int) : Option<CHandle<unit>>
