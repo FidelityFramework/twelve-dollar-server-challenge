@@ -12,6 +12,7 @@ Pure-Clef submission for the **$12 Server Challenge**, compiled directly from `.
 - **Data / JSON / SIMD Scanning**: Vendored **`Fidelity.Data`** (`deps/Fidelity.Data/{SpanScanner.clef, Json.clef}`) — Arena-backed `StructOfArrays` `JsonNodeSoA` parser with strict RFC 8259 UTF-16 surrogate-pair validation and PHG-inferred SIMD byte scanning (`fdFindByte1`, `fdSkipInlineWs`, `fdScanJsonPlainRun`)
 - **Database Driver & Direct Read Engine**:
   - `bindings/Fidelity.SQLite` (`[<FidelityExtern>]` / `[<Abi>]` / `[<NullTerminated>]`) statically linked against SHA-256-pinned SQLite **`3.54.1`** (`build/sqlite/libsqlite3.a`, zero dynamic `libsqlite3.so` `DT_NEEDED`)
+  - **Pure-Clef O(1) Direct-Indexed Page Cache (`src/PageCache.clef`, *vmcache* / *LeanStore* design)**: registers all 11 `sqlite3_pcache_methods2` callbacks via `sqlite3_config(SQLITE_CONFIG_PCACHE2, ...)` before `sqlite3_initialize()`, replacing SQLite's `pcache1Fetch` hash-table/LRU-relink path with a per-connection `MAP_ANONYMOUS | MAP_NORESERVE` direct page-pointer array + 7-instruction zero-call `xFetch` hit / 3-instruction `xUnpin` trampoline and second-chance clock eviction (100% Rule 5 compliant, fail-closed on install/self-test failure)
   - Direct SQLite B-tree page-cache reader (`src/BTree.clef`) for `GET /posts/:id` and `GET /feed`, plus direct B-tree existence probe + subquery-free `INSERT INTO likes VALUES (?1, ?2)` (`src/Database.clef`)
   - Background WAL checkpointer (`src/Checkpointer.clef`) with atomic `CK_EXITED` shutdown handshake
 - **HTTP Transport (`src/IoUring.clef`, `src/Main.clef`, `src/Http.clef`)**:
@@ -28,7 +29,7 @@ Pure-Clef submission for the **$12 Server Challenge**, compiled directly from `.
   - **Formal verification (`clef compile --check-only --analysis --no-cache`)**:
     - **`423/423` contracts proved (`417 T2, 4 T3, 2 T4`)**, `0` violated, `0` refuted
     - **Tier-4 constant-time proof** (`prove equal32IsConstantTime`: `Trace.ensureSameBranches |> Trace.ensureSameMemoryAddresses`) on HMAC-SHA256 signature verification (`src/Crypto.clef`)
-    - **`707/1128` obligations discharged**, **`13` PHG-inferred SIMD4 loops**
+    - **`710/1131` obligations discharged**, **`13` PHG-inferred SIMD4 loops**
 
 ## Build & Verification
 
@@ -51,13 +52,13 @@ bash test/run.sh submissions/clef-ubuntu-braidpoint
 
 Measured apples-to-apples on WSL2 Linux 6.18 against fresh copies of `seed/feed.db` (238 MiB, 50k users, 500k posts, 2M likes, `JWT_SECRET=twelve-dollar-challenge`), server pinned to core 0 (`taskset -c 0`), C keep-alive/pipelined load generators on cores 2–15 (`taskset -c 2-15`), `0` errors across all runs. Clef IR is linked at `--lto-O0` (zero `-O` optimization passes on Clef IR); `#1` Rust is built with Rust `1.94.0` `--release` + `-C target-cpu=native`:
 
-| Metric (1 pinned core) | `#1` Rust (`rust-iouring-kensac`, `-O3`) | Clef (`--lto-O0`) | Delta |
+| Metric (1 pinned core) | `#1` Rust (`rust-iouring-kensac`, `-O3`) | Clef (`--lto-O0` + `vmcache-pcache2`) | Delta |
 |---|---:|---:|---|
-| Binary size | `1.9 MiB` | **`1.6 MiB`** | **-16%** |
-| Peak RSS (`VmHWM`, `c=512 mix`) | `65.2 MiB` | **`36.2 MiB`** | **-44.5%** |
-| `mix` (`c=64`, 10 s) | `17,681 req/s` (max `253ms`) | **`29,570 req/s`** (max `7.5ms`) | **+67.2%**, **34× lower max** |
-| `mix` (`c=256`, 3-round A-B-B-A avg) | `30,364 req/s` (`28.25 µs`, `u=2.28 µs`, max `119ms`) | **`30,134 req/s`** (`28.83 µs`, **`u=2.26 µs`**, max `19.2ms`) | **-0.8% req/s (beats Rust on user CPU)**, **6.2× lower max** |
-| `mix` (`c=512`, 3-round A-B-B-A avg) | `29,927 req/s` (`28.39 µs`, `u=1.90 µs`, max `223ms`) | **`29,588 req/s`** (`28.71 µs`, `u=2.20 µs`, max `38.9ms`) | **-1.1% req/s (+0.32 µs/req)**, **5.7× lower max** |
-| Pipelined `GET /health` (`c=32, d=16`) | `232,440 req/s` (`1.85 µs/req`) | **`504,173 req/s`** (`1.73 µs/req`) | **2.17×** |
-| Pipelined `GET /posts/1` (`c=32, d=16`) | `216,000 req/s` (`2.14 µs/req`) | **`414,683 req/s`** (`2.11 µs/req`) | **1.92×** |
-| Pipelined `GET /feed` (`c=32, d=16`) | `134,904 req/s` (`4.65 µs/req`) | **`150,809 req/s`** (`5.96 µs/req`) | **1.12×** |
+| Binary size | `1.87 MiB` (`1,961,952 B`) | **`1.51 MiB` (`1,587,240 B`)** | **-19.1%** |
+| Peak RSS (`VmHWM`, `c=512 mix` avg / suite peak) | `67.2 MiB` / `70.4 MiB` | **`44.8 MiB` / `45.8 MiB`** | **-33.3% / -34.9%** |
+| `mix` (`c=64`, 2-round A-B-B-A avg) | `20,095 req/s` (max `23.0ms`) | **`30,447 req/s`** (max **`6.5ms`**) | **+51.5%**, **3.5× lower max** |
+| `mix` (`c=256`, 3-round A-B-B-A-A-B avg) | `31,481 req/s` (`27.87 µs`, `u=1.78 µs`, max `81.3ms`) | **`30,553 req/s`** (`28.86 µs`, `u=2.29 µs`, max **`19.4ms`**) | **-2.9% req/s (+0.99 µs/req)**, **4.2× lower max** |
+| `mix` (`c=512`, 3-round A-B-B-A-A-B avg) | `30,135 req/s` (`28.53 µs`, `u=1.70 µs`, max `177.0ms`) | **`29,504 req/s`** (`29.36 µs`, `u=2.16 µs`, max **`38.9ms`**) | **-2.1% req/s (+0.83 µs/req)**, **4.6× lower max** |
+| Pipelined `GET /health` (`c=32, d=16`, 2-round avg) | `241,977 req/s` (`1.75 µs/req`) | **`504,309 req/s`** (`1.76 µs/req`) | **2.08×** |
+| Pipelined `GET /posts/1` (`c=32, d=16`, 2-round avg) | `229,261 req/s` (`1.96 µs/req`) | **`413,435 req/s`** (`2.17 µs/req`) | **1.80×** |
+| Pipelined `GET /feed` (`c=32, d=16`, 2-round avg) | `154,604 req/s` (`3.92 µs/req`) | **`185,737 req/s`** (peak **`195.6k`**) | **1.20× (+20.1%)** |

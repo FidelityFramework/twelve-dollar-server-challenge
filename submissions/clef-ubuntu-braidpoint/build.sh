@@ -432,6 +432,118 @@ $0 == "declare i32 @__clef_spawn_checkpointer(i64)" {
     print "}"
     next
 }
+$0 == "declare i32 @__clef_pcache2_install()" {
+    # sqlite3_pcache_methods2 callback trampolines: C ABI (ptr / i32 / unsigned) <-> Clef i64, nothing else.
+    print "declare i32 @sqlite3_config(i32, ...)"
+    print "define internal i32 @__clef_pc_init(ptr %a) {"
+    print "  %ai = ptrtoint ptr %a to i64"
+    print "  %r = call i64 @clef_pcacheInit(i64 %ai)"
+    print "  %t = trunc i64 %r to i32"
+    print "  ret i32 %t"
+    print "}"
+    print "define internal void @__clef_pc_shutdown(ptr %a) {"
+    print "  %ai = ptrtoint ptr %a to i64"
+    print "  %r = call i64 @clef_pcacheShutdown(i64 %ai)"
+    print "  ret void"
+    print "}"
+    print "define internal ptr @__clef_pc_create(i32 %szPage, i32 %szExtra, i32 %purgeable) {"
+    print "  %a = sext i32 %szPage to i64"
+    print "  %b = sext i32 %szExtra to i64"
+    print "  %c = sext i32 %purgeable to i64"
+    print "  %r = call i64 @clef_pcacheCreate(i64 %a, i64 %b, i64 %c)"
+    print "  %p = inttoptr i64 %r to ptr"
+    print "  ret ptr %p"
+    print "}"
+    print "define internal void @__clef_pc_cachesize(ptr %c, i32 %n) {"
+    print "  %ci = ptrtoint ptr %c to i64"
+    print "  %ni = sext i32 %n to i64"
+    print "  %r = call i64 @clef_pcacheCachesize(i64 %ci, i64 %ni)"
+    print "  ret void"
+    print "}"
+    print "define internal i32 @__clef_pc_pagecount(ptr %c) {"
+    print "  %ci = ptrtoint ptr %c to i64"
+    print "  %r = call i64 @clef_pcachePagecount(i64 %ci)"
+    print "  %t = trunc i64 %r to i32"
+    print "  ret i32 %t"
+    print "}"
+    print "define internal ptr @__clef_pc_fetch(ptr %c, i32 %key, i32 %createFlag) {"
+    # Hit path inlined here so a cached xFetch makes zero calls at --lto-O0. Mirrors pcacheFetch in
+    # src/PageCache.clef: PC_DIRECT_CAP=4194304, PC_HDR_BYTES=4096, PG_STATE=20, PG_PINNED=1.
+    print "  %k = zext i32 %key to i64"
+    print "  %direct = icmp ult i32 %key, 4194304"
+    print "  br i1 %direct, label %probe, label %slow"
+    print "probe:"
+    print "  %dir = getelementptr i8, ptr %c, i64 4096"
+    print "  %slotPtr = getelementptr ptr, ptr %dir, i64 %k"
+    print "  %pg = load ptr, ptr %slotPtr, align 8"
+    print "  %miss = icmp eq ptr %pg, null"
+    print "  br i1 %miss, label %absent, label %hit"
+    print "hit:"
+    print "  %st = getelementptr i8, ptr %pg, i64 20"
+    print "  store i32 1, ptr %st, align 4"
+    print "  ret ptr %pg"
+    print "absent:"
+    print "  %nocreate = icmp eq i32 %createFlag, 0"
+    print "  br i1 %nocreate, label %none, label %slow"
+    print "none:"
+    print "  ret ptr null"
+    print "slow:"
+    print "  %ci = ptrtoint ptr %c to i64"
+    print "  %f = sext i32 %createFlag to i64"
+    print "  %r = call i64 @clef_pcacheFetch(i64 %ci, i64 %k, i64 %f)"
+    print "  %p = inttoptr i64 %r to ptr"
+    print "  ret ptr %p"
+    print "}"
+    print "define internal void @__clef_pc_unpin(ptr %c, ptr %pg, i32 %discard) {"
+    # Mirrors pcacheUnpin: PG_STATE=20, PG_WARM=2, PC_ANYUNPIN=80. Only a discard calls into Clef.
+    print "  %keep = icmp eq i32 %discard, 0"
+    print "  br i1 %keep, label %warm, label %slow"
+    print "warm:"
+    print "  %st = getelementptr i8, ptr %pg, i64 20"
+    print "  store i32 2, ptr %st, align 4"
+    print "  %any = getelementptr i8, ptr %c, i64 80"
+    print "  store i64 1, ptr %any, align 8"
+    print "  ret void"
+    print "slow:"
+    print "  %ci = ptrtoint ptr %c to i64"
+    print "  %pi = ptrtoint ptr %pg to i64"
+    print "  %d = sext i32 %discard to i64"
+    print "  %r = call i64 @clef_pcacheUnpin(i64 %ci, i64 %pi, i64 %d)"
+    print "  ret void"
+    print "}"
+    print "define internal void @__clef_pc_rekey(ptr %c, ptr %pg, i32 %oldKey, i32 %newKey) {"
+    print "  %ci = ptrtoint ptr %c to i64"
+    print "  %pi = ptrtoint ptr %pg to i64"
+    print "  %o = zext i32 %oldKey to i64"
+    print "  %n = zext i32 %newKey to i64"
+    print "  %r = call i64 @clef_pcacheRekey(i64 %ci, i64 %pi, i64 %o, i64 %n)"
+    print "  ret void"
+    print "}"
+    print "define internal void @__clef_pc_truncate(ptr %c, i32 %iLimit) {"
+    print "  %ci = ptrtoint ptr %c to i64"
+    print "  %l = zext i32 %iLimit to i64"
+    print "  %r = call i64 @clef_pcacheTruncate(i64 %ci, i64 %l)"
+    print "  ret void"
+    print "}"
+    print "define internal void @__clef_pc_destroy(ptr %c) {"
+    print "  %ci = ptrtoint ptr %c to i64"
+    print "  %r = call i64 @clef_pcacheDestroy(i64 %ci)"
+    print "  ret void"
+    print "}"
+    print "define internal void @__clef_pc_shrink(ptr %c) {"
+    print "  %ci = ptrtoint ptr %c to i64"
+    print "  %r = call i64 @clef_pcacheShrink(i64 %ci)"
+    print "  ret void"
+    print "}"
+    # struct sqlite3_pcache_methods2 { int iVersion; void *pArg; xInit; xShutdown; xCreate; xCachesize;
+    #   xPagecount; xFetch; xUnpin; xRekey; xTruncate; xDestroy; xShrink; } (SQLite copies it)
+    print "@__clef_pcache2_methods = internal global { i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr } { i32 1, ptr null, ptr @__clef_pc_init, ptr @__clef_pc_shutdown, ptr @__clef_pc_create, ptr @__clef_pc_cachesize, ptr @__clef_pc_pagecount, ptr @__clef_pc_fetch, ptr @__clef_pc_unpin, ptr @__clef_pc_rekey, ptr @__clef_pc_truncate, ptr @__clef_pc_destroy, ptr @__clef_pc_shrink }, align 8"
+    print "define i32 @__clef_pcache2_install() {"
+    print "  %rc = call i32 (i32, ...) @sqlite3_config(i32 18, ptr @__clef_pcache2_methods)"
+    print "  ret i32 %rc"
+    print "}"
+    next
+}
 { print }
 ' "$RAW_LL" > "$PATCHED_LL.tmp"
 
@@ -459,6 +571,12 @@ ld.lld --build-id=none \
     -o "$SCRIPT_DIR/bin/server" --no-rosegment
 
 chmod +x "$SCRIPT_DIR/bin/server" "$SCRIPT_DIR/start.sh"
+
+# Verify the pure-Clef pcache2 backend is linked and registered (no silent fallback to pcache1)
+if ! grep -q '^define i32 @__clef_pcache2_install()' "$PATCHED_LL"; then
+    echo "ERROR: pcache2 install glue was not emitted (extern declaration shape changed?)" >&2
+    exit 1
+fi
 
 # Verify SQLite is statically linked (zero dynamic libsqlite3 dependency)
 if readelf -d "$SCRIPT_DIR/bin/server" | grep -q "libsqlite3"; then

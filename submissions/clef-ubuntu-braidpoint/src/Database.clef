@@ -8,6 +8,7 @@ open Fidelity.SQLite.Statement
 open ChallengeServer.Domain
 open ChallengeServer.Http
 open ChallengeServer.PosixHost
+open ChallengeServer.PageCache
 open ChallengeServer.BTree
 
 type PreparedStmts = {
@@ -53,9 +54,12 @@ let closeDatabase (db: int) (stmts: PreparedStmts) : unit =
         ()
 
 let openDatabase (stmts: PreparedStmts) : int =
+    // The pcache2 backend must be registered before sqlite3_initialize; refuse to open on failure
+    // rather than run on the built-in cache.
+    let pcRc = installPageCache ()
     let _ = sqlite3_initialize ()
     let pathPtr = c_getenv "SQLITE_PATH"
-    if pathPtr = 0 then 0
+    if pathPtr = 0 || pcRc <> SQLITE_OK then 0
     else
         let dbOut : int array = Array.zeroCreate 1
         let rc = sqlite3_open_v2_ptr pathPtr dbOut (SQLITE_OPEN_READWRITE ||| SQLITE_OPEN_NOMUTEX) (strAddr "unix-excl")

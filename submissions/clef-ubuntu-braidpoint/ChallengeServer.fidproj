@@ -20,6 +20,7 @@ sources = [
     "src/Crypto.clef",
     "src/Http.clef",
     "src/PosixHost.clef",
+    "src/PageCache.clef",
     "src/Checkpointer.clef",
     "src/BTree.clef",
     "src/Database.clef",

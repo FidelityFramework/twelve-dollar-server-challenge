@@ -1,0 +1,343 @@
+// Zone B (Storage Seam): pure-Clef O(1) direct-indexed SQLite page cache (`sqlite3_pcache_methods2`).
+// Inspired by vmcache (Leis et al.) and LeanStore pointer swizzling: `pgno -> page*` is one array load,
+// and page memory is a demand-paged anonymous mapping, so untouched slots cost zero RSS.
+//
+// One private mapping per `xCreate` (zero state shared between connections or threads):
+//   [ header 4 KiB | direct array: PC_DIRECT_CAP x 8-byte page* | slab: hardCap x stride ]
+// Slot layout (stride is a multiple of 64):
+//   [ page header 32 B = sqlite3_pcache_page { pBuf, pExtra } + key + state + nextFree | szExtra | szPage ]
+//
+// State word: 1 = pinned (also used for free slots so the clock skips them),
+//             2 = unpinned and referenced, 0 = unpinned and cold (evictable).
+module ChallengeServer.PageCache
+
+open ChallengeServer.PosixHost
+
+let literal SYS_MADVISE = 28
+let literal MADV_DONTNEED = 4
+let literal MAP_NORESERVE = 16384
+
+let literal PC_HDR_BYTES = 4096
+let literal PC_DIRECT_CAP = 4194304
+let literal PC_SLAB_OFF = 33558528
+let literal PC_SLAB_BYTES = 1073741824
+let literal PC_SLAB_BYTES_SMALL = 134217728
+
+// Cache header field byte offsets
+let literal PC_SZPAGE = 0
+let literal PC_SZEXTRA = 8
+let literal PC_PURGEABLE = 16
+let literal PC_NMAX = 24
+let literal PC_NPAGE = 32
+let literal PC_STRIDE = 40
+let literal PC_HWM = 48
+let literal PC_HARDCAP = 56
+let literal PC_FREE = 64
+let literal PC_HAND = 72
+let literal PC_ANYUNPIN = 80
+let literal PC_MAXKEY = 88
+let literal PC_MAPLEN = 96
+let literal PC_BUFOFF = 104
+let literal PC_NCREATE = 112
+let literal PC_NEVICT = 120
+
+// Page header field byte offsets (pBuf and pExtra are the leading sqlite3_pcache_page)
+let literal PG_BUF = 0
+let literal PG_EXTRA = 8
+let literal PG_KEY = 16
+let literal PG_STATE = 20
+let literal PG_NEXT = 24
+let literal PG_HDR_BYTES = 32
+
+let literal PG_COLD = 0
+let literal PG_PINNED = 1
+let literal PG_WARM = 2
+
+[<FidelityExtern("clef_rt", "__clef_pcache2_install", Ret = Sint32)>]
+val pcache2Install () : int
+
+/// xInit: every cache instance is self-contained, so there is no global state to set up.
+let pcacheInit (arg: int) : int = 0
+
+/// xShutdown.
+let pcacheShutdown (arg: int) : int = 0
+
+/// xCreate: maps one isolated region per pager. Returns 0 if the mapping cannot be made.
+let pcacheCreate (szPage: int) (szExtra: int) (bPurgeable: int) : int =
+    if szPage < 512 || szPage > 65536 || szExtra < 0 || szExtra > 65536 then 0
+    else
+        let extra8 = ((szExtra + 7) / 8) * 8
+        let stride = ((PG_HDR_BYTES + extra8 + szPage + 63) / 64) * 64
+        let prot = PROT_READ ||| PROT_WRITE
+        let flags = MAP_PRIVATE ||| MAP_ANONYMOUS ||| MAP_NORESERVE
+        let mutable slabBytes = PC_SLAB_BYTES
+        let mutable region = sysMmap 0 (PC_SLAB_OFF + slabBytes) prot flags (-1) 0
+        if region <= 0 then
+            slabBytes <- PC_SLAB_BYTES_SMALL
+            region <- sysMmap 0 (PC_SLAB_OFF + slabBytes) prot flags (-1) 0
+        if region <= 0 then 0
+        else
+            let hardCap = slabBytes / stride
+            storeI64 (region + PC_SZPAGE) szPage
+            storeI64 (region + PC_SZEXTRA) szExtra
+            storeI64 (region + PC_PURGEABLE) bPurgeable
+            storeI64 (region + PC_NMAX) (if hardCap < 100 then hardCap else 100)
+            storeI64 (region + PC_STRIDE) stride
+            storeI64 (region + PC_HARDCAP) hardCap
+            storeI64 (region + PC_MAPLEN) (PC_SLAB_OFF + slabBytes)
+            storeI64 (region + PC_BUFOFF) (PG_HDR_BYTES + extra8)
+            region
+
+/// xCachesize: soft limit on cached pages, clamped to the slab's slot count.
+let pcacheCachesize (pCache: int) (nCachesize: int) : int =
+    let hardCap = loadI64 (pCache + PC_HARDCAP)
+    let n = if nCachesize < 0 then 0 elif nCachesize > hardCap then hardCap else nCachesize
+    storeI64 (pCache + PC_NMAX) n
+    0
+
+/// xPagecount.
+let pcachePagecount (pCache: int) : int =
+    loadI64 (pCache + PC_NPAGE)
+
+/// Linear scan for keys past the direct array (databases over 16 GiB at 4 KiB pages).
+let pcacheScanKey (pCache: int) (key: int) : int =
+    if key = 0 || key > loadI64 (pCache + PC_MAXKEY) then 0
+    else
+        let hwm = loadI64 (pCache + PC_HWM)
+        let stride = loadI64 (pCache + PC_STRIDE)
+        let mutable pg = pCache + PC_SLAB_OFF
+        let mutable i = 0
+        let mutable found = 0
+        while found = 0 && i < hwm do
+            if loadU32 (pg + PG_KEY) = key then found <- pg
+            pg <- pg + stride
+            i <- i + 1
+        found
+
+let pcacheLookup (pCache: int) (key: int) : int =
+    if key < PC_DIRECT_CAP then loadI64 (pCache + PC_HDR_BYTES + key * 8)
+    else pcacheScanKey pCache key
+
+/// Unmaps a live page and pushes its slot on the free list.
+let pcacheDiscard (pCache: int) (pg: int) : int =
+    let key = loadU32 (pg + PG_KEY)
+    if key <> 0 then
+        if key < PC_DIRECT_CAP then
+            storeI64 (pCache + PC_HDR_BYTES + key * 8) 0
+        storeU32 (pg + PG_KEY) 0
+        storeU32 (pg + PG_STATE) PG_PINNED
+        storeI64 (pg + PG_NEXT) (loadI64 (pCache + PC_FREE))
+        storeI64 (pCache + PC_FREE) pg
+        storeI64 (pCache + PC_NPAGE) (loadI64 (pCache + PC_NPAGE) - 1)
+    0
+
+/// Second-chance clock over the used slots. Returns an unmapped victim slot, or 0 when every page
+/// is pinned; in that case PC_ANYUNPIN is cleared so later misses skip the scan until an unpin.
+let pcacheSweep (pCache: int) : int =
+    let hwm = loadI64 (pCache + PC_HWM)
+    let stride = loadI64 (pCache + PC_STRIDE)
+    let slab = pCache + PC_SLAB_OFF
+    let mutable h = loadI64 (pCache + PC_HAND)
+    let mutable probes = hwm * 2
+    let mutable found = 0
+    if h >= hwm then h <- 0
+    while found = 0 && probes > 0 do
+        let pg = slab + h * stride
+        let st = loadU32 (pg + PG_STATE)
+        if st = PG_COLD then found <- pg
+        elif st = PG_WARM then storeU32 (pg + PG_STATE) PG_COLD
+        h <- h + 1
+        if h >= hwm then h <- 0
+        probes <- probes - 1
+    storeI64 (pCache + PC_HAND) h
+    if found = 0 then
+        storeI64 (pCache + PC_ANYUNPIN) 0
+    else
+        let oldKey = loadU32 (found + PG_KEY)
+        if oldKey < PC_DIRECT_CAP then
+            storeI64 (pCache + PC_HDR_BYTES + oldKey * 8) 0
+        storeU32 (found + PG_KEY) 0
+        storeU32 (found + PG_STATE) PG_PINNED
+        storeI64 (pCache + PC_NPAGE) (loadI64 (pCache + PC_NPAGE) - 1)
+        storeI64 (pCache + PC_NEVICT) (loadI64 (pCache + PC_NEVICT) + 1)
+    found
+
+/// Pops the free list, else bump-allocates the next never-touched slab slot. 0 when the slab is full.
+let pcacheAllocSlot (pCache: int) : int =
+    let free = loadI64 (pCache + PC_FREE)
+    if free <> 0 then
+        storeI64 (pCache + PC_FREE) (loadI64 (free + PG_NEXT))
+        free
+    else
+        let hwm = loadI64 (pCache + PC_HWM)
+        if hwm >= loadI64 (pCache + PC_HARDCAP) then 0
+        else
+            let pg = pCache + PC_SLAB_OFF + hwm * loadI64 (pCache + PC_STRIDE)
+            storeI64 (pg + PG_BUF) (pg + loadI64 (pCache + PC_BUFOFF))
+            storeI64 (pg + PG_EXTRA) (pg + PG_HDR_BYTES)
+            storeI64 (pCache + PC_HWM) (hwm + 1)
+            pg
+
+/// Binds a free slot to `key`, pinned. Zeroing the first 8 bytes of pExtra is how SQLite's
+/// pcache layer recognises a page it has to initialise.
+let pcacheAssign (pCache: int) (pg: int) (key: int) : int =
+    storeU32 (pg + PG_KEY) key
+    storeU32 (pg + PG_STATE) PG_PINNED
+    storeI64 (pg + PG_HDR_BYTES) 0
+    if key < PC_DIRECT_CAP then
+        storeI64 (pCache + PC_HDR_BYTES + key * 8) pg
+    if key > loadI64 (pCache + PC_MAXKEY) then
+        storeI64 (pCache + PC_MAXKEY) key
+    storeI64 (pCache + PC_NPAGE) (loadI64 (pCache + PC_NPAGE) + 1)
+    pg
+
+/// Miss path. createFlag 1 returns 0 at the soft limit when nothing is evictable (the pager then
+/// spills and retries with 2); createFlag 2 grows past the soft limit up to the slab's capacity.
+/// Non-purgeable caches hold the only copy of their pages and are never evicted from.
+let pcacheCreatePage (pCache: int) (key: int) (createFlag: int) : int =
+    if key = 0 then 0
+    else
+        let atLimit =
+            loadI64 (pCache + PC_PURGEABLE) <> 0
+            && loadI64 (pCache + PC_NPAGE) >= loadI64 (pCache + PC_NMAX)
+        let mutable pg = 0
+        if atLimit && loadI64 (pCache + PC_ANYUNPIN) <> 0 then
+            pg <- pcacheSweep pCache
+        if pg = 0 && (createFlag <> 1 || not atLimit) then
+            pg <- pcacheAllocSlot pCache
+        if pg = 0 then 0
+        else
+            storeI64 (pCache + PC_NCREATE) (loadI64 (pCache + PC_NCREATE) + 1)
+            pcacheAssign pCache pg key
+
+/// xFetch. Hit path: one bounds compare, one direct-array load, one pin store.
+let pcacheFetch (pCache: int) (key: int) (createFlag: int) : int =
+    if key < PC_DIRECT_CAP then
+        let pg = loadI64 (pCache + PC_HDR_BYTES + key * 8)
+        if pg <> 0 then
+            storeU32 (pg + PG_STATE) PG_PINNED
+            pg
+        elif createFlag = 0 then 0
+        else pcacheCreatePage pCache key createFlag
+    else
+        let pg = pcacheScanKey pCache key
+        if pg <> 0 then
+            storeU32 (pg + PG_STATE) PG_PINNED
+            pg
+        elif createFlag = 0 then 0
+        else pcacheCreatePage pCache key createFlag
+
+/// xUnpin.
+let pcacheUnpin (pCache: int) (pg: int) (discard: int) : int =
+    if discard <> 0 then pcacheDiscard pCache pg
+    else
+        storeU32 (pg + PG_STATE) PG_WARM
+        storeI64 (pCache + PC_ANYUNPIN) 1
+        0
+
+/// xRekey: any page already at `newKey` is discarded first, as the interface requires.
+let pcacheRekey (pCache: int) (pg: int) (oldKey: int) (newKey: int) : int =
+    if oldKey <> newKey && newKey <> 0 then
+        let existing = pcacheLookup pCache newKey
+        if existing <> 0 && existing <> pg then
+            let _ = pcacheDiscard pCache existing
+            ()
+        if oldKey < PC_DIRECT_CAP then
+            storeI64 (pCache + PC_HDR_BYTES + oldKey * 8) 0
+        storeU32 (pg + PG_KEY) newKey
+        if newKey < PC_DIRECT_CAP then
+            storeI64 (pCache + PC_HDR_BYTES + newKey * 8) pg
+        if newKey > loadI64 (pCache + PC_MAXKEY) then
+            storeI64 (pCache + PC_MAXKEY) newKey
+    0
+
+/// xTruncate: discards every page with key >= iLimit, pinned or not. O(1) when nothing is that high.
+let pcacheTruncate (pCache: int) (iLimit: int) : int =
+    if iLimit <= loadI64 (pCache + PC_MAXKEY) then
+        let hwm = loadI64 (pCache + PC_HWM)
+        let stride = loadI64 (pCache + PC_STRIDE)
+        let mutable pg = pCache + PC_SLAB_OFF
+        let mutable i = 0
+        while i < hwm do
+            let k = loadU32 (pg + PG_KEY)
+            if k <> 0 && k >= iLimit then
+                let _ = pcacheDiscard pCache pg
+                ()
+            pg <- pg + stride
+            i <- i + 1
+        storeI64 (pCache + PC_MAXKEY) (if iLimit > 0 then iLimit - 1 else 0)
+    0
+
+/// xDestroy.
+let pcacheDestroy (pCache: int) : int =
+    let _ = sysMunmap pCache (loadI64 (pCache + PC_MAPLEN))
+    0
+
+/// xShrink: drops every unpinned page; if that empties the cache, hands the slab back to the kernel.
+let pcacheShrink (pCache: int) : int =
+    let hwm = loadI64 (pCache + PC_HWM)
+    let stride = loadI64 (pCache + PC_STRIDE)
+    let mutable pg = pCache + PC_SLAB_OFF
+    let mutable i = 0
+    while i < hwm do
+        if loadU32 (pg + PG_STATE) <> PG_PINNED then
+            let _ = pcacheDiscard pCache pg
+            ()
+        pg <- pg + stride
+        i <- i + 1
+    storeI64 (pCache + PC_ANYUNPIN) 0
+    if loadI64 (pCache + PC_NPAGE) = 0 && hwm > 0 then
+        let _ = syscall6 SYS_MADVISE (pCache + PC_SLAB_OFF) (hwm * stride) MADV_DONTNEED 0 0 0
+        storeI64 (pCache + PC_HWM) 0
+        storeI64 (pCache + PC_FREE) 0
+        storeI64 (pCache + PC_HAND) 0
+        storeI64 (pCache + PC_MAXKEY) 0
+    0
+
+/// Startup self-test on a throwaway 4-page cache: hit, miss, eviction, rekey, truncate, overflow
+/// keys, shrink. Returns 0 on success, else the number of the first failing step.
+let pcacheSelfTest () : int =
+    let c = pcacheCreate 4096 256 1
+    if c = 0 then 1
+    else
+        let _ = pcacheInit 0
+        let _ = pcacheCachesize c 4
+        let mutable fail = 0
+        let p1 = pcacheFetch c 1 2
+        if p1 = 0 || pcacheFetch c 1 0 <> p1 || pcachePagecount c <> 1 then fail <- 2
+        if fail = 0 && (loadI64 (p1 + PG_BUF) = 0 || loadI64 (p1 + PG_EXTRA) <> p1 + PG_HDR_BYTES) then fail <- 3
+        let p2 = pcacheFetch c 2 2
+        let p3 = pcacheFetch c 3 2
+        let p4 = pcacheFetch c 4 2
+        if fail = 0 && (p2 = 0 || p3 = 0 || p4 = 0 || pcacheFetch c 5 0 <> 0) then fail <- 4
+        // All four pinned at the soft limit: createFlag 1 must refuse.
+        if fail = 0 && pcacheFetch c 5 1 <> 0 then fail <- 5
+        let _ = pcacheUnpin c p1 0
+        let p5 = pcacheFetch c 5 1
+        if fail = 0 && (p5 <> p1 || pcacheFetch c 1 0 <> 0 || pcachePagecount c <> 4) then fail <- 6
+        let _ = pcacheRekey c p5 5 9
+        if fail = 0 && (pcacheFetch c 9 0 <> p5 || pcacheFetch c 5 0 <> 0) then fail <- 7
+        // Rekey onto an occupied key discards the occupant.
+        let _ = pcacheUnpin c p4 0
+        let _ = pcacheRekey c p5 9 4
+        if fail = 0 && (pcacheFetch c 4 0 <> p5 || pcachePagecount c <> 3) then fail <- 8
+        let _ = pcacheTruncate c 3
+        if fail = 0 && (pcachePagecount c <> 1 || pcacheFetch c 3 0 <> 0 || pcacheFetch c 4 0 <> 0 || pcacheFetch c 2 0 <> p2) then fail <- 9
+        let big = PC_DIRECT_CAP + 7
+        let pb = pcacheFetch c big 2
+        if fail = 0 && (pb = 0 || pcacheFetch c big 0 <> pb) then fail <- 10
+        let _ = pcacheUnpin c pb 1
+        if fail = 0 && (pcacheFetch c big 0 <> 0 || pcachePagecount c <> 1) then fail <- 11
+        let _ = pcacheUnpin c p2 0
+        let _ = pcacheShrink c
+        if fail = 0 && (pcachePagecount c <> 0 || pcacheFetch c 2 0 <> 0) then fail <- 12
+        let _ = pcacheDestroy c
+        let _ = pcacheShutdown 0
+        fail
+
+/// Registers the cache with SQLite. Must run before `sqlite3_initialize`. Returns SQLITE_OK (0) on
+/// success; any other value means SQLite is still on its built-in cache and the caller must not proceed.
+let installPageCache () : int =
+    let st = pcacheSelfTest ()
+    if st <> 0 then 1000 + st
+    else pcache2Install ()
