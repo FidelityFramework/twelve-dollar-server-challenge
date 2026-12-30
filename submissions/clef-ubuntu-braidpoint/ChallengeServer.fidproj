@@ -14,8 +14,8 @@ libraries = ["m", "uring-ffi", "pthread"]
 archives = ["build/sqlite/libsqlite3.a"]
 
 [dependencies]
-Fidelity.Data = { path = "deps/Fidelity.Data/Fidelity.Data.fidproj" }
-Fidelity.SQLite = { path = "bindings/Fidelity.SQLite/Fidelity.SQLite.fidproj" }
+Data = { path = "deps/Data/Data.fidproj" }
+SQLite = { path = "bindings/SQLite/SQLite.fidproj" }
 
 [build]
 output_kind = "executable"

@@ -1,6 +1,6 @@
 // Generated from Farscape SQLite3 LP64 ABI specification (sqlite3.h 3.54.x)
 // Pure-NTU Clef surface: opaque CHandle<'T> phantom markers, zero raw pointers, static archive linking.
-module Fidelity.SQLite.Types
+module SQLite.Types
 
 // Opaque C handle phantom marker types (`spec/ffi-boundary.md §2.1`)
 type Sqlite3Db = { _sqlite3Db: int }

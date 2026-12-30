@@ -1,13 +1,13 @@
 // Zone B (Storage Seam): Direct SQLite 3.54.1 B-tree cursor reader over Pure-NTU `ReadOnlyView<int>`.
 // - Zero raw pointers, zero `clef_rt` externs, zero `memcpyRaw`/`strAddr`/`loadU8` hacks.
 // - `sqlite3BtreePayloadFetch` returns a zero-copy unboxed `ReadOnlyView<int>` (`OctetRoView`) pinned to the SQLite page (`v.Length = 0` on error).
-// - Uses `Array.blit` (16-lane SIMD vector copy) + `Fidelity.Data.SpanScanner.fdScanJsonPlainRun`.
+// - Uses `Array.blit` (16-lane SIMD vector copy) + `Data.SpanScanner.fdScanJsonPlainRun`.
 module ChallengeServer.BTree
 
-open Fidelity.Data.SpanScanner
-open Fidelity.SQLite.Types
-open Fidelity.SQLite.Connection
-open Fidelity.SQLite.Statement
+open Data.SpanScanner
+open SQLite.Types
+open SQLite.Connection
+open SQLite.Statement
 open ChallengeServer.Domain
 open ChallengeServer.UtcClock
 open ChallengeServer.Http
@@ -108,7 +108,7 @@ type BTreeState = {
 // ---- Zone B pinned-page ReadOnlyView -> TX arena adapter using SIMD Array.blit + fdScanJsonPlainRun ----
 
 /// Copies raw bytes once from pinned SQLite page view `src[srcOff..srcOff+len-1]` into `dst[pos..]`,
-/// then runs `Fidelity.Data.SpanScanner.fdScanJsonPlainRun` SIMD scan over `dst[pos..pos+len-1]`.
+/// then runs `Data.SpanScanner.fdScanJsonPlainRun` SIMD scan over `dst[pos..pos+len-1]`.
 let appendEscapedFromView (dst: int array) (cap: int) (pos: int) (src: ReadOnlyView<int>) (srcOff: int) (len: int) : int =
     let lim = if cap < dst.Length then cap else dst.Length
     if pos < 0 || srcOff < 0 || len < 0 || srcOff + len > src.Length || pos + len > lim then -1

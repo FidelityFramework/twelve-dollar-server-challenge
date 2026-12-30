@@ -1,5 +1,5 @@
 [package]
-name = "Fidelity.Data"
+name = "Data"
 version = "0.6.0"
 
 [compilation]

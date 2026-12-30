@@ -1,13 +1,13 @@
 // Zone A (Pure Clef): Canonical domain enums, register-packed BitPacked value structs with
-// verified invariants, and Arena-backed CacheLine-aligned StructOfArrays tables (matching Fidelity.Data).
+// verified invariants, and Arena-backed CacheLine-aligned StructOfArrays tables (matching Data).
 // Zero PosixHost imports, zero SQLite imports, zero hot-path allocations.
 module ChallengeServer.Domain
 
-open Fidelity.Data.Json
+open Data.Json
 
 // ---- Unified workPool byte-slab layout (keeps 100% memref<?xi8> promotion with minimal call arity) ----
-//   [0 .. 16383]          : 16 KiB JSON input staging buffer (index 0 for Fidelity.Data.Json.jsonParseBytes)
-//   [16384 .. 32767]      : 16 KiB Fidelity.Data.Json decoded textPool (separate buffer passed as jsonText)
+//   [0 .. 16383]          : 16 KiB JSON input staging buffer (index 0 for Data.Json.jsonParseBytes)
+//   [16384 .. 32767]      : 16 KiB Data.Json decoded textPool (separate buffer passed as jsonText)
 //   In workPool:
 //     [0 .. 16383]        : 16 KiB jsonIn / JWT decode buffer (starts at 0!)
 //     [16384 .. 16511]    : 128 B SHA-256 tail padding work block
@@ -184,7 +184,7 @@ type EnobufsEntry : struct(layout = BitPacked) = {
 }
     invariant (0 <= ConnIdx && ConnIdx <= 1048575 && 0 <= Gen && Gen <= 65535)
 
-// ---- RFC 0007 Arena-backed CacheLine-aligned StructOfArrays tables (matching Fidelity.Data) ----
+// ---- RFC 0007 Arena-backed CacheLine-aligned StructOfArrays tables (matching Data) ----
 
 /// Pipelined send node pool backed by a single Arena with statically verified pairwise View.disjoint invariants.
 type PipePoolSoA : struct(alignment = CacheLine) = {
@@ -270,7 +270,7 @@ type AuthClaims = {
     mutable NameLen: int
 }
 
-/// Reusable Fidelity.Data.Json parser arena & metadata (allocated once at startup).
+/// Reusable Data.Json parser arena & metadata (allocated once at startup).
 type JsonScratch = {
     Nodes: JsonNodeSoA
     Meta: int array

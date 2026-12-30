@@ -2,9 +2,9 @@
 // Pure-NTU Clef FFI: opaque CHandle<Sqlite3Db> / CHandle<Sqlite3Stmt>, zero-copy View.slice binds, zero raw pointers.
 module ChallengeServer.Database
 
-open Fidelity.SQLite.Types
-open Fidelity.SQLite.Connection
-open Fidelity.SQLite.Statement
+open SQLite.Types
+open SQLite.Connection
+open SQLite.Statement
 open ChallengeServer.Domain
 open ChallengeServer.Http
 open ChallengeServer.PosixHost

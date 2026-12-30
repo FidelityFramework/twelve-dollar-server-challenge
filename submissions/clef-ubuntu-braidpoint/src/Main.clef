@@ -1,12 +1,12 @@
 // Zone B (Multi-Ring io_uring Reactor): Pure-Clef 5-stage dataflow reactor over Linux io_uring.
-//   - Arena-backed CacheLine-aligned StructOfArrays (PipePoolSoA, WriteQueueSoA, HeldSendSoA) + Fidelity.Data.Json
+//   - Arena-backed CacheLine-aligned StructOfArrays (PipePoolSoA, WriteQueueSoA, HeldSendSoA) + Data.Json
 //   - Verified BitPacked connection tables (ConnMetaPacked, ConnSendPacked, ConnPendPacked, ConnPipePacked, EnobufsEntry)
 //   - Contiguous pipelined TX batch coalescing (16 pipelined responses -> 1 single IORING_OP_SEND)
 //   - Single-syscall submit+wait on Ring 0 steady state
 //   - Isolated per-item error handling in Phase-2 group commit
 module ChallengeServer.Main
 
-open Fidelity.SQLite.Types
+open SQLite.Types
 open ChallengeServer.Domain
 open ChallengeServer.UtcClock
 open ChallengeServer.Crypto

@@ -1,8 +1,8 @@
-module Fidelity.Data.SpanScanner
+module Data.SpanScanner
 
 // =========================================================================
 // Pure-NTU Zero-Allocation Byte-Span Scanner & Pooled Output Writer
-// Shared substrate for Fidelity.Data (JSON, TOML, CSV, YAML, XML).
+// Shared substrate for Data (JSON, TOML, CSV, YAML, XML).
 // =========================================================================
 
 // Common error codes (0 = OK, negative = error)

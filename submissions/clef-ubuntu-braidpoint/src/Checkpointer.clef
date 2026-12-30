@@ -4,8 +4,8 @@
 // - Never commits on its own connection so the reactor's SQLite page cache is never invalidated.
 module ChallengeServer.Checkpointer
 
-open Fidelity.SQLite.Types
-open Fidelity.SQLite.Connection
+open SQLite.Types
+open SQLite.Connection
 open ChallengeServer.PosixHost
 
 let literal SQLITE_CHECKPOINT_PASSIVE = 0

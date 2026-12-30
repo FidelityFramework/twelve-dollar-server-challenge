@@ -1,5 +1,5 @@
 [package]
-name = "Fidelity.SQLite"
+name = "SQLite"
 version = "0.2.0"
 
 [build]

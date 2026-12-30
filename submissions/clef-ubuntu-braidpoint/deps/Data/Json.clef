@@ -1,5 +1,5 @@
-module Fidelity.Data.Json
-open Fidelity.Data.SpanScanner
+module Data.Json
+open Data.SpanScanner
 
 // =========================================================================
 // Pure-NTU Zero-Allocation RFC 8259 JSON Parser & Serializer

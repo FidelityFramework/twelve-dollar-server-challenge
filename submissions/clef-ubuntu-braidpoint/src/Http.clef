@@ -1,11 +1,11 @@
 // Zone A (Pure Clef): HTTP/1.1 framing, strict version validation, readable route classification,
-// HS256 JWT auth + POST body validation powered directly by `Fidelity.Data.Json` & `Fidelity.Data.SpanScanner`,
+// HS256 JWT auth + POST body validation powered directly by `Data.Json` & `Data.SpanScanner`,
 // and BitPacked RespSpan HTTP response framing.
 // STRICT ZONE A: Zero PosixHost imports, zero SQLite imports, zero Database imports, zero raw pointers.
 module ChallengeServer.Http
 
-open Fidelity.Data.SpanScanner
-open Fidelity.Data.Json
+open Data.SpanScanner
+open Data.Json
 open ChallengeServer.Domain
 open ChallengeServer.Crypto
 
@@ -141,7 +141,7 @@ let hexDigitChar (n: int) : int =
     if d < 10 then int '0' + d else (int 'a' - 10) + d
 
 /// Appends JSON-escaped content (WITHOUT outer quotes) from Clef octet slice `src[off..off+len-1]`
-/// using `Fidelity.Data.SpanScanner.fdScanJsonPlainRun` SIMD fast-runs + bulk `Array.blit`.
+/// using `Data.SpanScanner.fdScanJsonPlainRun` SIMD fast-runs + bulk `Array.blit`.
 let appendEscapedBytesInner (dst: int array) (cap: int) (pos: int) (src: int array) (off: int) (len: int) : int =
     let lim = if cap < dst.Length then cap else dst.Length
     let endIdx = off + len
@@ -192,7 +192,7 @@ let appendEscapedBytesInner (dst: int array) (cap: int) (pos: int) (src: int arr
                 i <- i + 1
         p
 
-// ---- HTTP Framing Scanners (built on Fidelity.Data.SpanScanner SIMD primitives) ----
+// ---- HTTP Framing Scanners (built on Data.SpanScanner SIMD primitives) ----
 
 let findByte (buf: int array) (fromIdx: int) (limit: int) (target: int) : int =
     ensure fun r -> r >= -1 && (limit < 0 || r < limit)
@@ -492,7 +492,7 @@ let classifyRoute (buf: int array) (frame: RequestFrame) : RouteKind =
     frame.Route <- route
     route
 
-// ---- Stage 2b: HS256 JWT Authentication via Fidelity.Data.Json (Rule 5: fresh per request) ----
+// ---- Stage 2b: HS256 JWT Authentication via Data.Json (Rule 5: fresh per request) ----
 
 let authenticate (buf: int array) (frame: RequestFrame) (now: int)
                  (cs: CryptoState) (js: JsonScratch) (claims: AuthClaims)
@@ -531,7 +531,7 @@ let authenticate (buf: int array) (frame: RequestFrame) (now: int)
                     let rootId = js.Meta.[4]
                     if jsonKind js.Nodes rootId <> JSON_OBJECT then AuthOutcome.InvalidOrExpired
                     else
-                        // Single-pass walk over Fidelity.Data.Json root object children (replaces 3 linear jsonProp scans)
+                        // Single-pass walk over Data.Json root object children (replaces 3 linear jsonProp scans)
                         let mutable expId = -1
                         let mutable subId = -1
                         let mutable nameId = -1
@@ -571,7 +571,7 @@ let authenticate (buf: int array) (frame: RequestFrame) (now: int)
                                 claims.NameLen <- js.Nodes.Data1.[nameId]
                                 AuthOutcome.Ok
 
-// ---- Stage 2c: Unicode Whitespace Trimming & POST /posts Body Validation via Fidelity.Data.Json ----
+// ---- Stage 2c: Unicode Whitespace Trimming & POST /posts Body Validation via Data.Json ----
 
 let wsAt (buf: int array) (i: int) (endIdx: int) : int =
     ensure fun r -> r >= 0 && r <= 3
@@ -609,7 +609,7 @@ let countUtf8Codepoints (buf: int array) (off: int) (len: int) : int =
                 cps <- cps + 1
         if cps >= 0 then cps else 0
 
-/// Pure Stage 2c validation for `POST /posts` using `Fidelity.Data.Json.jsonParseBytes`.
+/// Pure Stage 2c validation for `POST /posts` using `Data.Json.jsonParseBytes`.
 /// Returns register-packed `BitPacked` `TrimmedSlice` carrying both slice bounds and `PostBodyError` (zero side-channel mutation!).
 let validatePostBody (buf: int array) (frame: RequestFrame) (js: JsonScratch)
                      (workPool: int array) (jsonText: int array) : TrimmedSlice =
